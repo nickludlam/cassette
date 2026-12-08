@@ -195,8 +195,8 @@ actor PlayerService: PlayerServiceProtocol {
             flushQueueOnSeek: true,
             bufferSizeInSeconds: 20,
             secondsRequiredToStartPlaying: 1,
-            gracePeriodAfterSeekInSeconds: 0.5,
-            secondsRequiredToStartPlayingAfterBufferUnderrun: 1,
+            gracePeriodAfterSeekInSeconds: 2.5,
+            secondsRequiredToStartPlayingAfterBufferUnderrun: 6,
             enableLogs: false
         )
         let player = AudioPlayer(configuration: playerConfig)
@@ -1204,6 +1204,12 @@ actor PlayerService: PlayerServiceProtocol {
         // Cancel any active fade and restore volume — repositioning during a fade
         // would otherwise leave the player stuck at a low volume.
         cancelFadeTasks()
+        // A seek closes the HTTP stream and reopens it at a new byte offset, draining the
+        // ring buffer to zero. The reopened stream must re-buffer over whatever latency the
+        // link has, so stop the background full-track cache download and next-track prefetch
+        // from competing with it for bandwidth during that window.
+        cancelPendingCacheDownload()
+        cancelPendingPrefetch()
         // Finalize the current segment and start a fresh one so that only
         // audio actually heard after the seek point is counted in played time.
         if currentPlaySegmentStart != nil {
