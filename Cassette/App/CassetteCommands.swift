@@ -20,8 +20,13 @@ struct CassetteCommands: Commands {
     var body: some Commands {
         CommandMenu("Playback") {
             Button("Play / Pause") {
-                NotificationCenter.default.post(name: .cassetteTogglePlayPause, object: nil)
+                // App-lifetime route, shared with SpaceBarPlayPauseShortcut, so playback still
+                // toggles when no window is open to observe a notification.
+                Task { await NowPlayingBridge.performTogglePlayPause?() }
             }
+            // Space is also handled by SpaceBarPlayPauseShortcut (a local event monitor) so the key
+            // keeps working regardless of focus and with no window open; this remains the visible
+            // menu affordance.
             .keyboardShortcut(.space, modifiers: [])
 
             Divider()

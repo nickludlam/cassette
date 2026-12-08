@@ -82,9 +82,6 @@ struct RootViewMacOS: View {
     /// type checker will solve in reasonable time.
     private func commandHandlers(_ content: some View) -> some View {
         content
-            .onReceive(NotificationCenter.default.publisher(for: .cassetteTogglePlayPause)) { _ in
-                Task { await handleTogglePlayPause() }
-            }
             .onReceive(NotificationCenter.default.publisher(for: .cassetteSkipNext)) { _ in
                 Task { try? await container?.playerService.skipToNext() }
             }
@@ -180,15 +177,6 @@ struct RootViewMacOS: View {
             NotificationCenter.default.post(name: .cassetteFavoriteDidChange, object: nil)
         } catch {
             container.toastService.showError(String(localized: "Couldn't update favorites. Please try again."))
-        }
-    }
-
-    private func handleTogglePlayPause() async {
-        guard let container else { return }
-        if container.playerState.playbackState == .playing {
-            await container.playerService.pause()
-        } else {
-            await container.playerService.resume()
         }
     }
 

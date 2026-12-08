@@ -119,6 +119,8 @@ struct CassetteApp: App {
             #endif
             .onAppear {
                 #if os(macOS)
+                // Space-bar play/pause must work regardless of focus — see SpaceBarPlayPauseShortcut.
+                SpaceBarPlayPauseShortcut.install()
                 NSApplication.shared.windows
                     .first { $0.title == "Mini Player" }?
                     .close()
