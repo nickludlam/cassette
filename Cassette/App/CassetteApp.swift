@@ -90,7 +90,7 @@ struct CassetteApp: App {
     #endif
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main") {
             Group {
                 if let container {
                     RootView()

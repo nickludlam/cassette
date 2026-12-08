@@ -5,11 +5,16 @@
 
 #if os(macOS)
 import SwiftUI
+import AppKit
 
 struct CassetteCommands: Commands {
     /// Passed in rather than read from the environment: a `Commands` body sits outside the
     /// view hierarchy, so it has no `appContainer`. Same shape as `CassetteSettingsScene`.
     let container: AppContainer?
+
+    /// Opens or focuses the main window (⌘0). `openWindow` is a system-provided environment value,
+    /// so it is available here even though custom `.environment` values are not.
+    @Environment(\.openWindow) private var openWindow
 
     /// Seeking is meaningless without a track, and impossible on a live stream.
     private var seekUnavailable: Bool {
@@ -18,6 +23,10 @@ struct CassetteCommands: Commands {
     }
 
     var body: some Commands {
+        // The main window is single-instance: remove the WindowGroup-provided New Window (⌘N)
+        // command so the user can't create extra copies.
+        CommandGroup(replacing: .newItem) { }
+
         CommandMenu("Playback") {
             Button("Play / Pause") {
                 NotificationCenter.default.post(name: .cassetteTogglePlayPause, object: nil)
@@ -79,6 +88,26 @@ struct CassetteCommands: Commands {
                 NotificationCenter.default.post(name: .cassetteFocusSearch, object: nil)
             }
             .keyboardShortcut("f", modifiers: .command)
+        }
+
+        // Matches Music.app's ⌘0: restore the primary window if it's open (minimized or behind
+        // other windows), or reopen it if it was closed with the red button.
+        CommandGroup(before: .windowArrangement) {
+            Button("Show Main Window") {
+                showMainWindow()
+            }
+            .keyboardShortcut("0", modifiers: .command)
+        }
+    }
+
+    private func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.frameAutosaveName == "CassetteMainWindow" }) {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            // A closed window is destroyed, so reopen it through SwiftUI.
+            openWindow(id: "main")
         }
     }
 }
