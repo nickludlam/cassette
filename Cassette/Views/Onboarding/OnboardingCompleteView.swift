@@ -74,14 +74,25 @@ struct OnboardingCompleteView: View {
                 .animation(.spring(duration: 0.5, bounce: 0.3).delay(0.5), value: appeared)
             }
 
-            // Fade-to-black overlay — fully opaque before handoff to main app
-            Color.black
+            // Fade-to-destination overlay — fully opaque before handoff to main app. Not black:
+            // the app follows the system appearance, so a black fade flashes a dark window before
+            // a light main window appears.
+            handoffBackground
                 .ignoresSafeArea()
                 .opacity(transitioning ? 1 : 0)
                 .animation(.easeInOut(duration: 0.4), value: transitioning)
                 .allowsHitTesting(false)
         }
         .onAppear { appeared = true }
+    }
+
+    /// The colour the main window will be behind this fade, so the handoff is invisible either way.
+    private var handoffBackground: Color {
+        #if os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #else
+        CassetteColors.backgroundPrimary
+        #endif
     }
 
     private func startTransition() {

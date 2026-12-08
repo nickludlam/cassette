@@ -63,7 +63,9 @@ struct OnboardingView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CassetteColors.backgroundPrimary.ignoresSafeArea())
         #endif
-        .preferredColorScheme(.dark)
+        // No preferredColorScheme: onboarding follows the system appearance like the rest of the
+        // app (see Settings > Appearance). Pinning it dark here made the SwiftUI content dark on
+        // macOS while the window chrome and the Add Server sheet stayed light.
         .animation(.easeInOut(duration: 0.3), value: step)
         .task {
             // Existing users upgrading: server already set, skip all onboarding steps.
