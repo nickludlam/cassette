@@ -49,6 +49,7 @@ struct DetailHeroView: View {
                 Text(title)
                     .font(.system(size: 28, weight: .bold))
                     .lineLimit(2)
+                    .textSelection(.enabled)
 
                 if let primaryLine {
                     Text(primaryLine)
