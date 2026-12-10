@@ -56,6 +56,7 @@ struct DetailHeroView: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(Color.cassetteAccent)
                         .lineLimit(1)
+                        .textSelection(.enabled)
                 }
 
                 if let secondaryLine {
