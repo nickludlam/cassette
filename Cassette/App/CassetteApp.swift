@@ -19,6 +19,10 @@ struct CassetteApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     #endif
+    // Owns process-lifetime keyboard shortcuts that must not depend on a window existing.
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var macAppDelegate
+    #endif
     @Environment(\.scenePhase) private var scenePhase
 
     // Statics for BGTask handler access — set once after AppContainer init.
@@ -119,8 +123,6 @@ struct CassetteApp: App {
             #endif
             .onAppear {
                 #if os(macOS)
-                // Space-bar play/pause must work regardless of focus — see SpaceBarPlayPauseShortcut.
-                SpaceBarPlayPauseShortcut.install()
                 NSApplication.shared.windows
                     .first { $0.title == "Mini Player" }?
                     .close()
