@@ -36,6 +36,21 @@ struct EditServerView: View {
                         dismiss()
                     }
                 }
+                .keyboardShortcut(.cancelAction)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button {
+                    Task { await performSave() }
+                } label: {
+                    if viewModel.isSaving {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Save")
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!viewModel.canSave || viewModel.isSaving)
             }
         }
         #endif
@@ -80,22 +95,15 @@ struct EditServerView: View {
         .formStyle(.grouped)
         #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
-        #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             saveButton
         }
+        #endif
     }
 
     private var saveButton: some View {
         Button {
-            Task {
-                await viewModel.save()
-                if viewModel.connectionError == nil,
-                   viewModel.saveError == nil,
-                   !viewModel.hasUnsavedChanges {
-                    dismiss()
-                }
-            }
+            Task { await performSave() }
         } label: {
             if viewModel.isSaving {
                 ProgressView()
@@ -113,14 +121,29 @@ struct EditServerView: View {
         .background(.regularMaterial)
     }
 
+    private func performSave() async {
+        await viewModel.save()
+        if viewModel.connectionError == nil,
+           viewModel.saveError == nil,
+           !viewModel.hasUnsavedChanges {
+            dismiss()
+        }
+    }
+
     private var serverSection: some View {
         Section("Server") {
-            TextField("https://music.example.com", text: $viewModel.serverURL)
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
-                #endif
+            TextField(
+                text: $viewModel.serverURL,
+                prompt: Text(verbatim: "https://music.example.com")
+            ) {
+                Text("Server URL")
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
             invalidURLHint
             httpWarning
         }
@@ -129,6 +152,7 @@ struct EditServerView: View {
     private var credentialsSection: some View {
         Section("Credentials") {
             TextField("Username", text: $viewModel.username)
+                .textContentType(.username)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -153,12 +177,14 @@ struct EditServerView: View {
     private var passwordField: some View {
         if isPasswordRevealed {
             TextField("Password", text: $viewModel.password)
+                .textContentType(.password)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
         } else {
             SecureField("Password", text: $viewModel.password)
+                .textContentType(.password)
         }
     }
 

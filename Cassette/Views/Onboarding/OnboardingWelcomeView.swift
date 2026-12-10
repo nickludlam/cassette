@@ -75,9 +75,14 @@ struct OnboardingWelcomeView: View {
             }
         }) {
             if let viewModel {
+                #if os(macOS)
+                ServerFormView(viewModel: viewModel)
+                    .frame(minWidth: 480, minHeight: 400)
+                #else
                 NavigationStack {
                     ServerFormView(viewModel: viewModel)
                 }
+                #endif
             }
         }
     }

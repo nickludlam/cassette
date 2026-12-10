@@ -27,7 +27,9 @@ struct ConnectionErrorView: View {
                 .foregroundStyle(CassetteColors.textPrimary)
                 .padding(.bottom, CassetteSpacing.xs)
 
-            Text(error.presentation.description)
+            // Verbatim, not LocalizedStringKey: SwiftUI auto-links bare URLs in localized Text,
+            // which made the "(e.g. https://music.example.com)" hint clickable.
+            Text(verbatim: String(localized: error.presentation.description))
                 .font(.subheadline)
                 .foregroundStyle(CassetteColors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -7,56 +7,117 @@ import SwiftUI
 
 struct ServerFormView: View {
     @Bindable var viewModel: OnboardingViewModel
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case serverURL, username, password
+    }
 
     var body: some View {
         Form {
             Section("Server") {
-                TextField("https://music.example.com", text: $viewModel.serverURL)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
+                TextField(
+                    text: $viewModel.serverURL,
+                    prompt: Text(verbatim: "https://music.example.com")
+                ) {
+                    Text("Server URL")
+                }
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                .focused($focusedField, equals: .serverURL)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
                 invalidURLHint
                 httpWarning
             }
 
             Section("Credentials") {
                 TextField("Username", text: $viewModel.username)
+                    .textContentType(.username)
                     .autocorrectionDisabled()
+                    .focused($focusedField, equals: .username)
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
                 SecureField("Password", text: $viewModel.password)
+                    .textContentType(.password)
+                    .focused($focusedField, equals: .password)
             }
 
             errorSection
 
             customHeadersSection
-
-            Section {
-                Button {
-                    Task { await viewModel.addServer() }
-                } label: {
-                    if viewModel.isLoading {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Connecting…")
-                        }
-                        .frame(maxWidth: .infinity)
-                    } else {
-                        Text("Connect & Save")
-                            .frame(maxWidth: .infinity)
-                    }
-                }
-                .disabled(viewModel.isLoading || !viewModel.canSubmit)
-            }
         }
+        .formStyle(.grouped)
+        .defaultFocus($focusedField, .serverURL)
+        .disabled(viewModel.isLoading)
         .navigationTitle("Add Server")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            connectButton
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+            }
+        }
+        #else
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                connectToolbarButton
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
         #endif
     }
+
+    private var connectButton: some View {
+        Button {
+            Task { await viewModel.addServer() }
+        } label: {
+            if viewModel.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Connecting…")
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                Text("Connect & Save")
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(viewModel.isLoading || !viewModel.canSubmit)
+        .padding(.horizontal)
+        .padding(.vertical, CassetteSpacing.m)
+        .background(.regularMaterial)
+    }
+
+    #if os(macOS)
+    private var connectToolbarButton: some View {
+        Button {
+            Task { await viewModel.addServer() }
+        } label: {
+            if viewModel.isLoading {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Text("Connect")
+            }
+        }
+        .disabled(viewModel.isLoading || !viewModel.canSubmit)
+    }
+    #endif
 
     // MARK: - Error / warning helpers
 
