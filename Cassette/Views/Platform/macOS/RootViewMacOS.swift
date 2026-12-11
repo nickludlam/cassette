@@ -30,8 +30,14 @@ struct RootViewMacOS: View {
 
     private var mainContent: some View {
         ZStack {
-            MainWindowConfigurator(isFullPlayerVisible: isShowingFullPlayer) { mainWindow = $0 }
-                .frame(width: 0, height: 0)
+            MainWindowConfigurator { window in
+                // Set the window flag before publishing the window to SwiftUI state. Writing state
+                // here from `updateNSView` used to re-enter the view update while SwiftUI's own KVO
+                // observer was servicing `isMovableByWindowBackground`.
+                window?.isMovableByWindowBackground = isShowingFullPlayer
+                mainWindow = window
+            }
+            .frame(width: 0, height: 0)
 
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebarContent
@@ -80,6 +86,9 @@ struct RootViewMacOS: View {
         // Navigation only exists while this view does, so the monitor belongs here rather than in
         // the app delegate. Installation is idempotent across window reopens.
         .onAppear { MouseNavigationButtons.install() }
+        .onChange(of: isShowingFullPlayer) { _, visible in
+            mainWindow?.isMovableByWindowBackground = visible
+        }
         .onChange(of: selection) { _, _ in
             if isShowingFullPlayer { withAnimation { isShowingFullPlayer = false } }
         }
@@ -489,7 +498,6 @@ private struct FreshReleasesSidebarView: View {
 // MARK: - Window configurator
 
 private struct MainWindowConfigurator: NSViewRepresentable {
-    let isFullPlayerVisible: Bool
     let onWindowChange: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> NSView {
@@ -497,23 +505,20 @@ private struct MainWindowConfigurator: NSViewRepresentable {
         DispatchQueue.main.async {
             guard let window = view.window else { return }
             window.setFrameAutosaveName("CassetteMainWindow")
-            onWindowChange(window)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            onWindowChange(nsView.window)
-            guard let window = nsView.window else { return }
             // titlebarAppearsTransparent must be true unconditionally: on macOS 26 (Liquid Glass)
             // the titlebar material bleeds a frosted-glass overlay into scrolled content when
             // this is false, and no SwiftUI modifier can suppress it. The full-player overlay
             // sets it to true anyway, so keeping it true at all times is consistent.
             window.titlebarAppearsTransparent = true
-            window.isMovableByWindowBackground = isFullPlayerVisible
+            onWindowChange(window)
         }
+        return view
     }
+
+    /// Deliberately empty. Mutating the window from here used to re-enter SwiftUI's own KVO
+    /// handling of `isMovableByWindowBackground`, which could crash in `LazyPreventsWindowDragFeature`.
+    /// The root view updates the one changing flag from `.onChange(of:)` instead.
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 #endif
 
