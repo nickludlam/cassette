@@ -74,6 +74,20 @@ struct CassetteCommands: Commands {
             .keyboardShortcut("e", modifiers: .command)
         }
 
+        CommandGroup(after: .sidebar) {
+            // Also the fallback for mouse drivers that translate the extra buttons into keyboard
+            // shortcuts instead of emitting raw `otherMouseDown` events.
+            Button("Back") {
+                NotificationCenter.default.post(name: .cassetteNavigateBack, object: NSApp.keyWindow)
+            }
+            .keyboardShortcut("[", modifiers: .command)
+
+            Button("Forward") {
+                NotificationCenter.default.post(name: .cassetteNavigateForward, object: NSApp.keyWindow)
+            }
+            .keyboardShortcut("]", modifiers: .command)
+        }
+
         CommandGroup(after: .toolbar) {
             Button("Search") {
                 NotificationCenter.default.post(name: .cassetteFocusSearch, object: nil)

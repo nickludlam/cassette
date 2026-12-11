@@ -73,6 +73,10 @@ extension Notification.Name {
     static let cassetteOpenFullPlayer = Notification.Name("cassette.openFullPlayer")
     static let cassetteOpenFullPlayerLyrics = Notification.Name("cassette.openFullPlayerLyrics")
     static let cassetteSelectAlbums = Notification.Name("cassette.selectAlbums")
+    /// Posted by the mouse's Back/Forward buttons and the matching menu commands; the macOS root
+    /// view owns the navigation history.
+    static let cassetteNavigateBack    = Notification.Name("cassette.navigateBack")
+    static let cassetteNavigateForward = Notification.Name("cassette.navigateForward")
     static let cassetteNavigateToAlbum    = Notification.Name("cassetteNavigateToAlbum")
     static let cassetteNavigateToArtist   = Notification.Name("cassetteNavigateToArtist")
     static let cassetteNavigateToPlaylist = Notification.Name("cassetteNavigateToPlaylist")

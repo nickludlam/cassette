@@ -19,14 +19,18 @@ struct RootViewMacOS: View {
     @State private var isShowingFullPlayer = false
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var navigationPath = NavigationPath()
+    @State private var navigationHistory = BackForwardHistory<NavigationPath>()
+    /// The window hosting this root view; navigation notifications are scoped to it so a click in
+    /// another window cannot move this stack.
+    @State private var mainWindow: NSWindow?
 
     var body: some View {
-        commandHandlers(mainContent)
+        navigationCommandHandlers(commandHandlers(mainContent))
     }
 
     private var mainContent: some View {
         ZStack {
-            MainWindowConfigurator(isFullPlayerVisible: isShowingFullPlayer)
+            MainWindowConfigurator(isFullPlayerVisible: isShowingFullPlayer) { mainWindow = $0 }
                 .frame(width: 0, height: 0)
 
             NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -73,8 +77,14 @@ struct RootViewMacOS: View {
         }
         .frame(minWidth: 1100, minHeight: 500)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        // Navigation only exists while this view does, so the monitor belongs here rather than in
+        // the app delegate. Installation is idempotent across window reopens.
+        .onAppear { MouseNavigationButtons.install() }
         .onChange(of: selection) { _, _ in
             if isShowingFullPlayer { withAnimation { isShowingFullPlayer = false } }
+        }
+        .onChange(of: navigationPath.count) { oldCount, newCount in
+            recordNavigationChange(from: oldCount, to: newCount)
         }
     }
 
@@ -145,6 +155,54 @@ struct RootViewMacOS: View {
                 selection = .section(.home)
                 navigationPath.append(HomeDestination.playlistById(id: id, name: name, coverArtId: coverArtId, hasZoomSource: false))
             }
+    }
+
+    /// Split out of `commandHandlers` for the same reason it was split from `body`: these two
+    /// notifications push the modifier chain past what the type checker will solve in reasonable
+    /// time.
+    private func navigationCommandHandlers(_ content: some View) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .cassetteNavigateBack)) { note in
+                guard isFromMainWindow(note) else { return }
+                navigateBack()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .cassetteNavigateForward)) { note in
+                guard isFromMainWindow(note) else { return }
+                navigateForward()
+            }
+    }
+
+    private func isFromMainWindow(_ notification: Notification) -> Bool {
+        guard let eventWindow = notification.object as? NSWindow else { return false }
+        return eventWindow === mainWindow
+    }
+
+    // MARK: - Navigation history
+
+    /// Back/Forward for the detail stack, driven by the mouse's extra buttons and the View menu.
+    /// No-ops at either end rather than beeping: the buttons are easy to hit by accident.
+    private func navigateBack() {
+        // The full player is an overlay, so a Back press there should close it before it starts
+        // popping the album or artist underneath.
+        if isShowingFullPlayer {
+            withAnimation { isShowingFullPlayer = false }
+            return
+        }
+        guard navigationPath.count > 0 else { return }
+        navigationHistory.prepareBack(from: navigationPath)
+        navigationPath.removeLast()
+    }
+
+    private func navigateForward() {
+        guard !isShowingFullPlayer, let destination = navigationHistory.prepareForward() else { return }
+        navigationPath = destination
+    }
+
+    /// Keeps the history truthful through every push and pop, including the native back chevron
+    /// and `dismiss()` in a detail view, which change the path without going through
+    /// `navigateBack()`.
+    private func recordNavigationChange(from oldCount: Int, to newCount: Int) {
+        navigationHistory.recordChange(current: navigationPath, from: oldCount, to: newCount)
     }
 
     // MARK: - Playback
@@ -432,18 +490,21 @@ private struct FreshReleasesSidebarView: View {
 
 private struct MainWindowConfigurator: NSViewRepresentable {
     let isFullPlayerVisible: Bool
+    let onWindowChange: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
             guard let window = view.window else { return }
             window.setFrameAutosaveName("CassetteMainWindow")
+            onWindowChange(window)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
+            onWindowChange(nsView.window)
             guard let window = nsView.window else { return }
             // titlebarAppearsTransparent must be true unconditionally: on macOS 26 (Liquid Glass)
             // the titlebar material bleeds a frosted-glass overlay into scrolled content when
