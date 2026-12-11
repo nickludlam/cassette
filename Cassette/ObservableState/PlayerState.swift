@@ -17,6 +17,10 @@ final class PlayerState {
     var queue: [DisplayableSong] = []
     var currentIndex: Int = 0
     var playbackState: PlaybackState = .idle
+    /// True while AudioStreaming is waiting for stream data. Kept separate from `playbackState`:
+    /// the transport stays `.playing` so pause/resume keep working, but player surfaces show a
+    /// spinner instead of silently looking like they are playing.
+    var isBuffering: Bool = false
     var position: TimeInterval = 0
     var duration: TimeInterval = 0
     var repeatMode: RepeatMode = .off

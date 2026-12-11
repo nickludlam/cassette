@@ -55,6 +55,14 @@ actor PlayerService: PlayerServiceProtocol {
     /// inside that state, where writing it back would feed observation into itself.
     private var smartShuffleSnapshot: SmartShuffleSnapshot?
     private var liveStreamStallTask: Task<Void, Never>?
+    /// Watches a queue track that stays in AudioStreaming's buffering state. AudioStreaming emits
+    /// no error for a stream that never delivers data, so without this the transport can sit in
+    /// `bufferring` forever while the UI still says "playing".
+    private var bufferStallTask: Task<Void, Never>?
+    /// Invalidates an armed watchdog when the track changes or playback stops.
+    private var bufferStallGeneration = 0
+    private var streamStallRecovery = StreamStallRecovery()
+    private nonisolated static let bufferStallTimeout: TimeInterval = 20
 
     private var audioSessionConfigured: Bool
     #if os(iOS)
@@ -298,6 +306,13 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     private func startPlayback(song: DisplayableSong, source: MediaSource, serverId: UUID) async {
+        // A new track gets its own stall watchdog and its own retry budget. The generation also
+        // rejects a timeout armed for the previous track.
+        cancelBufferStallWatchdog()
+        bufferStallGeneration &+= 1
+        streamStallRecovery.playbackStarted()
+        await MainActor.run { state.isBuffering = false }
+
         // Record the previous track before transitioning (state.currentTrack still holds it here).
         await recordCurrentTrackPlayback(trigger: wasTrackCompletedNaturally ? "track_completed" : "user_skipped")
         wasTrackCompletedNaturally = false
@@ -472,6 +487,8 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Live Stream
 
     func playRadio(_ station: InternetRadioStation) async throws {
+        cancelBufferStallWatchdog()
+        bufferStallGeneration &+= 1
         cancelPendingScrobble()
         cancelPendingCacheDownload()
         cancelFadeTasks()
@@ -514,6 +531,7 @@ actor PlayerService: PlayerServiceProtocol {
             state.isSmartShuffleActive = false
             state.originalQueueEndIndex = nil
             state.playbackState = .loading
+            state.isBuffering = false
             state.position = 0
             state.duration = 0
         }
@@ -613,6 +631,7 @@ actor PlayerService: PlayerServiceProtocol {
         await MainActor.run {
             state.currentRadio = nil
             state.playbackState = .idle
+            state.isBuffering = false
             toastService.show(
                 "Stream unavailable. The radio may be down or use an unsupported format.",
                 style: .error,
@@ -1021,6 +1040,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func pause() async {
         logPlaybackCommand("pause")
+        cancelBufferStallWatchdog()
         cancelFadeTasks()
         finalizePlaySegment()
         audioPlayer.pause()
@@ -1029,7 +1049,10 @@ actor PlayerService: PlayerServiceProtocol {
         sessionActivationRetryTask = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
-        await MainActor.run { state.playbackState = .paused }
+        await MainActor.run {
+            state.playbackState = .paused
+            state.isBuffering = false
+        }
         await pushPositionSnapshot(rate: 0.0)
         stopProgressTimer()
         stopPositionSaveTimer()
@@ -1045,6 +1068,16 @@ actor PlayerService: PlayerServiceProtocol {
 
     func resume() async {
         logPlaybackCommand("resume")
+        // After a stream-stall timeout the engine has been stopped but the queue and selection
+        // remain. Pressing play is the user's retry, so start the current track again instead of
+        // resuming an engine that is no longer in a resumable state.
+        let currentPlaybackState = await MainActor.run { state.playbackState }
+        if case .error = currentPlaybackState {
+            let (queue, index) = await MainActor.run { (state.queue, state.currentIndex) }
+            guard queue.indices.contains(index) else { return }
+            try? await play(tracks: queue, startIndex: index)
+            return
+        }
         let restoredPosition = pendingRestoreInfo?.seekTime
         // User explicitly pressed play — cancel any pending restore auto-pause and lift eof guard.
         restorePauseTask?.cancel()
@@ -1144,6 +1177,8 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Stop
 
     func stop() async {
+        cancelBufferStallWatchdog()
+        bufferStallGeneration &+= 1
         cancelPendingScrobble()
         cancelPendingCacheDownload()
         cancelPendingPrefetch()
@@ -1177,6 +1212,7 @@ actor PlayerService: PlayerServiceProtocol {
         isRestoringSession = false
         await MainActor.run {
             state.playbackState = .idle
+            state.isBuffering = false
             state.currentTrack = nil
             state.currentRadio = nil
             state.isSmartShuffleActive = false
@@ -2172,6 +2208,7 @@ actor PlayerService: PlayerServiceProtocol {
         currentPlaySegmentStart = nil
         trackPlayStartDate = nil
 
+        cancelBufferStallWatchdog()
         cancelFadeTasks()
         stopProgressTimer()
         stopPositionSaveTimer()
@@ -2190,6 +2227,7 @@ actor PlayerService: PlayerServiceProtocol {
         let duration = await MainActor.run { state.duration }
         await MainActor.run {
             state.playbackState = .paused
+            state.isBuffering = false
             state.position = duration   // park at the very end of the still-selected last track
         }
         await pushPositionSnapshot(rate: 0)
@@ -2204,12 +2242,116 @@ actor PlayerService: PlayerServiceProtocol {
         }
     }
 
+    // MARK: - Stream stall recovery
+
+    /// AudioStreaming reports `bufferring` while it waits for stream data, but emits no error if
+    /// the data never arrives. Treat a long stay in that state as a stall.
+    private func armBufferStallWatchdog() async {
+        // A delegate task from an earlier state change can arrive after the player has already
+        // moved on. Do not let a stale `bufferring` leave the spinner up.
+        guard audioPlayer.state == .bufferring else {
+            await MainActor.run { state.isBuffering = false }
+            return
+        }
+        let (playbackState, isLive) = await MainActor.run { (state.playbackState, state.isLiveStream) }
+        guard isLive || playbackState == .playing || playbackState == .loading else { return }
+        await MainActor.run { state.isBuffering = true }
+
+        // Radio has its own stall handling; only queue tracks get this recovery path.
+        guard !isLive, bufferStallTask == nil else { return }
+        let generation = bufferStallGeneration
+        bufferStallTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.bufferStallTimeout))
+            guard !Task.isCancelled else { return }
+            await self?.bufferStallWatchdogFired(generation: generation)
+        }
+    }
+
+    private func cancelBufferStallWatchdog() {
+        bufferStallTask?.cancel()
+        bufferStallTask = nil
+    }
+
+    private func bufferStallWatchdogFired(generation: Int) async {
+        bufferStallTask = nil
+        // The track changed or playback stopped while this timer was running.
+        guard generation == bufferStallGeneration else { return }
+        guard audioPlayer.state == .bufferring else {
+            await MainActor.run { state.isBuffering = false }
+            return
+        }
+        guard await MainActor.run(body: { !state.isLiveStream }) else { return }
+
+        switch streamStallRecovery.streamStalled() {
+        case .retry:
+            Logger.player.warning("[NET-AUDIO] stream stayed buffering for \(Int(Self.bufferStallTimeout))s — retrying once")
+            await retryStalledStream()
+        case .fail:
+            Logger.player.error("[NET-AUDIO] stream stalled again after retry — surfacing timeout")
+            await surfaceStreamStall()
+        }
+    }
+
+    /// Re-resolves the current track and restarts AudioStreaming on a fresh connection. This is
+    /// deliberately not `startPlayback`: the track has already been reported and scrobbled, and
+    /// only the network request needs replacing.
+    private func retryStalledStream() async {
+        cancelPendingCacheDownload()
+        cancelPendingPrefetch()
+
+        let (track, position) = await MainActor.run { (state.currentTrack, state.position) }
+        guard let track else { return }
+        do {
+            let freshSource: MediaSource
+            if let serverId = await MainActor.run(body: { serverService.state.activeServer?.id }) {
+                freshSource = try await mediaResolver.resolve(songId: track.id, serverId: serverId)
+            } else if let currentSource {
+                freshSource = currentSource
+            } else {
+                throw CassetteError.serverNotConfigured
+            }
+
+            currentSource = freshSource
+            // Restarting a mid-track stall from zero would repeat the opening seconds. The
+            // `.playing` callback applies this seek once the fresh stream is running.
+            if position > 1 {
+                pendingRestoreInfo = (seekTime: position, pause: false)
+            }
+            Logger.player.info("[NET-AUDIO] retrying '\(track.title, privacy: .public)' from \(position, format: .fixed(precision: 1))s")
+            audioPlayer.play(url: freshSource.url, headers: freshSource.customHeaders)
+        } catch {
+            Logger.player.error("[NET-AUDIO] stream retry failed — \(error, privacy: .public)")
+            await surfaceStreamStall()
+        }
+    }
+
+    /// Stops the UI from claiming it is playing when the stream is unrecoverable. The existing
+    /// timeout error already has a localized message; reusing it avoids a new untranslated string.
+    private func surfaceStreamStall() async {
+        cancelBufferStallWatchdog()
+        cancelPendingCacheDownload()
+        cancelPendingPrefetch()
+        stopProgressTimer()
+        stopPositionSaveTimer()
+        audioPlayer.stop()
+        pendingRestoreInfo = nil
+        await MainActor.run {
+            state.isBuffering = false
+            state.playbackState = .error(.timeout)
+            toastService.showError(CassetteError.timeout.localizedDescription)
+        }
+        await pushPositionSnapshot(rate: 0)
+    }
+
     // MARK: - Delegate callbacks
 
     /// Called by AudioStreamingDelegate when AudioPlayer's state changes.
     func handleAudioStateChanged(_ newState: AudioPlayerState) async {
         switch newState {
         case .playing:
+            cancelBufferStallWatchdog()
+            streamStallRecovery.playbackStarted()
+            await MainActor.run { state.isBuffering = false }
             guard let info = pendingRestoreInfo else { break }
             pendingRestoreInfo = nil
             // Seek while engine is running — processSource() is a no-op when paused.
@@ -2236,7 +2378,14 @@ actor PlayerService: PlayerServiceProtocol {
                 self.isRestoringSession = false
                 Logger.player.info("[RESTORE] seek landed — paused at \(self.audioPlayer.progress, format: .fixed(precision: 1))s")
             }
+        case .bufferring:
+            await armBufferStallWatchdog()
+        case .ready, .paused, .stopped, .disposed:
+            cancelBufferStallWatchdog()
+            await MainActor.run { state.isBuffering = false }
         case .error:
+            cancelBufferStallWatchdog()
+            await MainActor.run { state.isBuffering = false }
             Logger.player.error("[PLAYER] AudioStreaming entered error state")
             let isLive = await MainActor.run { state.isLiveStream }
             if isLive {
@@ -2252,6 +2401,8 @@ actor PlayerService: PlayerServiceProtocol {
 
     /// Called by AudioStreamingDelegate on unexpected errors.
     func handleAudioError(_ error: AudioPlayerError) async {
+        cancelBufferStallWatchdog()
+        await MainActor.run { state.isBuffering = false }
         Logger.player.error("[PLAYER] AudioStreaming unexpected error: \(error.localizedDescription, privacy: .public)")
         let isLive = await MainActor.run { state.isLiveStream }
         if isLive {

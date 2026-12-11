@@ -17,7 +17,9 @@ struct MiniPlayerWindowView: View {
     private var playerState: PlayerState? { container?.playerState }
     private var currentTrack: DisplayableSong? { playerState?.currentTrack }
     private var isPlaying: Bool { playerState?.playbackState == .playing }
-    private var isLoading: Bool { playerState?.playbackState == .loading }
+    private var isLoading: Bool {
+        playerState?.playbackState == .loading || playerState?.isBuffering == true
+    }
     private var noTrack: Bool { currentTrack == nil }
 
     var body: some View {
