@@ -39,21 +39,24 @@ struct RootViewMacOS: View {
                     // its content instead. Verified to propagate from here into the Lists nested
                     // inside the NavigationStack below.
                     .contentMargins(.bottom, CassetteMacOSLayout.playerBarReservedHeight, for: .scrollContent)
+                    // Fade only the detail column. On the whole NavigationSplitView this overlay
+                    // veiled the sidebar's server footer and painted an opaque band over its
+                    // translucent material.
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: Color(nsColor: .windowBackgroundColor).opacity(0.6), location: 0.5),
+                                .init(color: Color(nsColor: .windowBackgroundColor), location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 80)
+                        .allowsHitTesting(false)
+                    }
             }
             .navigationSplitViewStyle(.balanced)
-            .overlay(alignment: .bottom) {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: Color(nsColor: .windowBackgroundColor).opacity(0.6), location: 0.5),
-                        .init(color: Color(nsColor: .windowBackgroundColor), location: 1),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 80)
-                .allowsHitTesting(false)
-            }
             .overlay(alignment: .bottom) {
                 BottomPlayerBar(onArtworkTap: { withAnimation { isShowingFullPlayer = true } })
                     .frame(maxWidth: 600)
