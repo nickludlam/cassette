@@ -10,13 +10,6 @@ import OSLog
 import SwiftSonic
 
 struct BottomPlayerBar: View {
-    /// How the bar reads in the window. `.floating` is the iOS-style glass capsule
-    /// over content; `.bottomBar` is macOS chrome that owns a strip of the window.
-    enum Presentation: Equatable {
-        case floating
-        case bottomBar
-    }
-
     @Environment(\.appContainer) private var container
     @Environment(ArtworkImageCache.self) private var artworkImageCache
 
@@ -33,7 +26,6 @@ struct BottomPlayerBar: View {
     @State private var barWidth: CGFloat = 800
 
     var onArtworkTap: (() -> Void)? = nil
-    var presentation: Presentation = .floating
 
     private var playerState: PlayerState? { container?.playerState }
     private var currentTrack: DisplayableSong? { playerState?.currentTrack }
@@ -76,32 +68,20 @@ struct BottomPlayerBar: View {
         }
         .frame(height: 50)
         .background {
-            switch presentation {
-            case .floating:
-                if #available(macOS 26.0, *) {
-                    Capsule()
-                        .fill(.clear)
-                        .glassEffect(.regular, in: Capsule())
-                } else {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                }
-            case .bottomBar:
-                // The surrounding bar supplies the material and divider.
-                Color.clear
+            if #available(macOS 26.0, *) {
+                Capsule()
+                    .fill(.clear)
+                    .glassEffect(.regular, in: Capsule())
+            } else {
+                Capsule()
+                    .fill(.ultraThinMaterial)
             }
         }
         .overlay {
-            if presentation == .floating {
-                Capsule()
-                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
-            }
+            Capsule()
+                .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
         }
-        .shadow(
-            color: presentation == .floating ? .black.opacity(0.15) : .clear,
-            radius: presentation == .floating ? 10 : 0,
-            y: presentation == .floating ? 2 : 0
-        )
+        .shadow(color: .black.opacity(0.15), radius: 10, y: 2)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
         .onChange(of: isCompact) { _, compact in
             if compact && showVolumeSlider {
