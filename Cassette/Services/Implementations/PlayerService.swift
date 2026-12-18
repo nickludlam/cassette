@@ -17,6 +17,26 @@ nonisolated enum CrossfadePhase: Sendable {
     case fadeIn
 }
 
+/// How a user seek should reach the audio engine in its current state.
+nonisolated enum SeekDelivery: Equatable, Sendable {
+    /// The engine is running (or buffering) and can take the seek now.
+    case engine
+    /// The engine cannot process the seek yet (paused, cold-restored, or parked at the
+    /// end of the queue). Hold it until playback is resumed or restarted.
+    case deferUntilResume
+    /// A cold-restored track is waiting for its first play; move the pending restore
+    /// target so the deferred seek on first `.playing` lands on the user's position.
+    case updatePendingRestore
+}
+
+/// What `resume()` should do after the queue stopped cleanly at its end.
+nonisolated enum EndOfQueueResume: Equatable, Sendable {
+    /// The user did not move the play bar: restart the queue from track 0.
+    case restartQueue
+    /// The user moved the play bar: start the still-selected current track at that position.
+    case resumeCurrent(trackIndex: Int, position: TimeInterval)
+}
+
 actor PlayerService: PlayerServiceProtocol {
     nonisolated let state: PlayerState
 
@@ -48,6 +68,9 @@ actor PlayerService: PlayerServiceProtocol {
     /// Pending seek + optional pause applied once the player first reaches `.playing`.
     /// Used for session restoration and end-of-queue rewind.
     private var pendingRestoreInfo: (seekTime: Double, pause: Bool)?
+    /// Seek target recorded while the engine could not take it yet (paused, cold-restored,
+    /// or parked at the end of the queue). Applied when playback resumes or restarts.
+    private var deferredSeekPosition: TimeInterval?
     /// Source of the currently playing track; kept for repeat-one replay.
     private var currentSource: MediaSource?
     /// The queue Smart Shuffle replaced, kept so leaving the mode can put it back.
@@ -244,6 +267,20 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     private func play(tracks: [DisplayableSong], startIndex: Int, markShuffled: Bool) async throws {
+        try await play(
+            tracks: tracks,
+            startIndex: startIndex,
+            markShuffled: markShuffled,
+            startPosition: 0
+        )
+    }
+
+    private func play(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        markShuffled: Bool,
+        startPosition: TimeInterval
+    ) async throws {
         guard tracks.indices.contains(startIndex) else { return }
 
         // Resolve the target server BEFORE mutating any queue/shuffle state, so an early failure
@@ -294,10 +331,15 @@ actor PlayerService: PlayerServiceProtocol {
             throw error
         }
 
-        await startPlayback(song: song, source: source, serverId: serverId)
+        await startPlayback(song: song, source: source, serverId: serverId, startPosition: startPosition)
     }
 
-    private func startPlayback(song: DisplayableSong, source: MediaSource, serverId: UUID) async {
+    private func startPlayback(
+        song: DisplayableSong,
+        source: MediaSource,
+        serverId: UUID,
+        startPosition: TimeInterval = 0
+    ) async {
         // Record the previous track before transitioning (state.currentTrack still holds it here).
         await recordCurrentTrackPlayback(trigger: wasTrackCompletedNaturally ? "track_completed" : "user_skipped")
         wasTrackCompletedNaturally = false
@@ -381,9 +423,14 @@ actor PlayerService: PlayerServiceProtocol {
         stopProgressTimer()
         liveStreamStallTask?.cancel()
         liveStreamStallTask = nil
-        let startingPosition = pendingRestoreInfo?.seekTime ?? 0
+        let carriedRestorePosition = pendingRestoreInfo?.seekTime ?? 0
+        let startingPosition = startPosition > 0 ? startPosition : 0
+        let reportedStartPosition = startPosition > 0 ? startPosition : carriedRestorePosition
         currentSource = source
-        pendingRestoreInfo = nil
+        deferredSeekPosition = nil
+        // An explicit start position (resuming an ended queue after a scrub) must survive
+        // until the engine first reports `.playing`, where handleAudioStateChanged applies it.
+        pendingRestoreInfo = startPosition > 0 ? (seekTime: startPosition, pause: false) : nil
         // Starting a new track can interrupt a muted parking play (end-of-queue rewind)
         // without going through resume()/stop() — cancel the deferred pause and unmute,
         // otherwise the new track would start silent or get paused 150 ms in.
@@ -414,7 +461,7 @@ actor PlayerService: PlayerServiceProtocol {
             // it, a cold-launched player (default 1.0) plays the first track loud, ignoring a low slider.
             audioPlayer.volume = restoredVolume
         }
-        enqueuePlaybackReport(.starting, track: song, position: startingPosition)
+        enqueuePlaybackReport(.starting, track: song, position: reportedStartPosition)
         audioPlayer.play(url: source.url, headers: source.customHeaders)
         if fadingInAllowed {
             performFadeIn(duration: crossfadeConfig.duration)
@@ -424,12 +471,12 @@ actor PlayerService: PlayerServiceProtocol {
         await MainActor.run {
             state.currentTrack = song
             state.duration = duration
-            state.position = 0
+            state.position = startingPosition
             state.playbackState = .playing
             state.isPlaybackAvailable = true
         }
 
-        enqueuePlaybackReport(.playing, track: song, position: startingPosition)
+        enqueuePlaybackReport(.playing, track: song, position: reportedStartPosition)
 
         startProgressTimer()
 
@@ -1045,7 +1092,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func resume() async {
         logPlaybackCommand("resume")
-        let restoredPosition = pendingRestoreInfo?.seekTime
+        let restoredPosition = deferredSeekPosition ?? pendingRestoreInfo?.seekTime
         // User explicitly pressed play — cancel any pending restore auto-pause and lift eof guard.
         restorePauseTask?.cancel()
         restorePauseTask = nil
@@ -1068,9 +1115,27 @@ actor PlayerService: PlayerServiceProtocol {
             stoppedAtEndOfQueue = false
             pendingRestoreInfo = nil
             let queue = await MainActor.run { state.queue }
+            let currentIndex = await MainActor.run { state.currentIndex }
+            let seekTarget = deferredSeekPosition
+            deferredSeekPosition = nil
             if !queue.isEmpty {
-                AudioSessionLog.log("[CMD] resume path=end-of-queue → play(tracks:) from track 0 origin=\(PlaybackCommandOrigin.current.rawValue)")
-                try? await play(tracks: queue, startIndex: 0)
+                switch Self.endOfQueueResume(
+                    pendingSeek: seekTarget,
+                    currentIndex: currentIndex,
+                    queueCount: queue.count
+                ) {
+                case let .resumeCurrent(trackIndex, position):
+                    AudioSessionLog.log("[CMD] resume path=end-of-queue-seek → play(tracks:) index=\(trackIndex) at \(position)s origin=\(PlaybackCommandOrigin.current.rawValue)")
+                    try? await play(
+                        tracks: queue,
+                        startIndex: trackIndex,
+                        markShuffled: false,
+                        startPosition: position
+                    )
+                case .restartQueue:
+                    AudioSessionLog.log("[CMD] resume path=end-of-queue → play(tracks:) from track 0 origin=\(PlaybackCommandOrigin.current.rawValue)")
+                    try? await play(tracks: queue, startIndex: 0)
+                }
                 return
             }
         }
@@ -1078,6 +1143,11 @@ actor PlayerService: PlayerServiceProtocol {
         // Cold-restore path: session activation was deferred at launch, so the player was never
         // started. Start fresh now that the user has explicitly triggered playback.
         if audioPlayer.state == .ready, let source = currentSource {
+            if let target = deferredSeekPosition {
+                deferredSeekPosition = nil
+                let shouldPause = pendingRestoreInfo?.pause ?? false
+                pendingRestoreInfo = (seekTime: target, pause: shouldPause)
+            }
             if let info = pendingRestoreInfo, info.pause {
                 pendingRestoreInfo = (seekTime: info.seekTime, pause: false)
             }
@@ -1091,7 +1161,23 @@ actor PlayerService: PlayerServiceProtocol {
         } else {
             // AudioStreaming's resume() only acts from its paused state; any other state makes it a silent no-op.
             AudioSessionLog.log("[CMD] resume path=engine-resume engine=\(audioPlayer.state) origin=\(PlaybackCommandOrigin.current.rawValue)")
-            audioPlayer.resume()
+            if let target = deferredSeekPosition {
+                deferredSeekPosition = nil
+                if let source = currentSource, Self.isLocalSource(source) {
+                    // A local file may have reached EOF in its source while paused, leaving no
+                    // reading entry for resume()+seek to restart. Reopen it and apply the target
+                    // on first `.playing` instead.
+                    pendingRestoreInfo = (seekTime: target, pause: false)
+                    audioPlayer.play(url: source.url, headers: source.customHeaders)
+                } else {
+                    // AudioStreaming records a seek made in `.paused` but never processes it on
+                    // resume(), so issue the seek only after the engine is running again.
+                    audioPlayer.resume()
+                    audioPlayer.seek(to: target)
+                }
+            } else {
+                audioPlayer.resume()
+            }
         }
         await MainActor.run { state.playbackState = .playing }
         await pushPositionSnapshot(rate: 1.0)
@@ -1119,6 +1205,49 @@ actor PlayerService: PlayerServiceProtocol {
             Logger.player.warning("[RESTORE] cold-start re-resolve failed — keeping stored source: \(error, privacy: .public)")
             return nil
         }
+    }
+
+    private nonisolated static func isLocalSource(_ source: MediaSource) -> Bool {
+        switch source {
+        case .downloaded, .cached:
+            return true
+        case .stream, .liveStream:
+            return false
+        }
+    }
+
+    /// Whether a seek should be sent to the engine now or held for resume/start.
+    nonisolated static func seekDelivery(
+        engineState: AudioPlayerState,
+        stoppedAtEndOfQueue: Bool,
+        hasPendingRestore: Bool
+    ) -> SeekDelivery {
+        if stoppedAtEndOfQueue {
+            return .deferUntilResume
+        }
+        switch engineState {
+        case .paused:
+            return .deferUntilResume
+        case .ready:
+            return hasPendingRestore ? .updatePendingRestore : .deferUntilResume
+        default:
+            return .engine
+        }
+    }
+
+    /// After the queue ended cleanly, a scrub means "play this track from here";
+    /// with no scrub, keep the existing restart-from-track-0 behaviour.
+    nonisolated static func endOfQueueResume(
+        pendingSeek: TimeInterval?,
+        currentIndex: Int,
+        queueCount: Int
+    ) -> EndOfQueueResume {
+        guard let pendingSeek,
+              queueCount > 0,
+              (0..<queueCount).contains(currentIndex) else {
+            return .restartQueue
+        }
+        return .resumeCurrent(trackIndex: currentIndex, position: max(0, pendingSeek))
     }
 
     func togglePlayPause() async {
@@ -1174,6 +1303,7 @@ actor PlayerService: PlayerServiceProtocol {
         await replayGainService?.resetGain()
         currentSource = nil
         pendingRestoreInfo = nil
+        deferredSeekPosition = nil
         isRestoringSession = false
         await MainActor.run {
             state.playbackState = .idle
@@ -1204,14 +1334,32 @@ actor PlayerService: PlayerServiceProtocol {
         // Cancel any active fade and restore volume — repositioning during a fade
         // would otherwise leave the player stuck at a low volume.
         cancelFadeTasks()
+        // Record the target on the observable state immediately: the engine may not be able
+        // to take the seek until resume/start, and the scrubber must still confirm the drag.
+        await MainActor.run { state.position = position }
         // Finalize the current segment and start a fresh one so that only
         // audio actually heard after the seek point is counted in played time.
         if currentPlaySegmentStart != nil {
             finalizePlaySegment()
             currentPlaySegmentStart = Date()
         }
-        audioPlayer.seek(to: position)
-        await MainActor.run { state.position = position }
+        switch Self.seekDelivery(
+            engineState: audioPlayer.state,
+            stoppedAtEndOfQueue: stoppedAtEndOfQueue,
+            hasPendingRestore: pendingRestoreInfo != nil
+        ) {
+        case .deferUntilResume:
+            deferredSeekPosition = position
+        case .updatePendingRestore:
+            deferredSeekPosition = nil
+            if var info = pendingRestoreInfo {
+                info.seekTime = position
+                pendingRestoreInfo = info
+            }
+        case .engine:
+            deferredSeekPosition = nil
+            audioPlayer.seek(to: position)
+        }
         await pushPositionSnapshot()
         await saveSession()
     }
@@ -1574,6 +1722,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func restoreSession() async {
         guard let data = await sessionService.loadRestoredSession() else { return }
+        deferredSeekPosition = nil
 
         let track = data.queue[data.currentIndex]
         await MainActor.run {
@@ -2183,6 +2332,7 @@ actor PlayerService: PlayerServiceProtocol {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
         pendingRestoreInfo = nil
+        deferredSeekPosition = nil
         stoppedAtEndOfQueue = true
 
         Logger.player.info("[PLAYBACK] End of queue (repeat off) — stopped cleanly at end; resume restarts from track 0")
