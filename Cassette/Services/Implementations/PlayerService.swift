@@ -76,6 +76,7 @@ actor PlayerService: PlayerServiceProtocol {
     private var isHandlingEndOfTrack = false
     /// Guards the terminal error transition against AudioStreaming's repeated error callbacks.
     private var isHandlingPlaybackError = false
+    private var playbackErrorRecovery = PlaybackErrorRecovery()
     /// True when playback stopped cleanly at the END of the queue (repeat off). `resume()` reads this to restart
     /// from track 0 instead of replaying the last track (which would hit EOF and re-stop — the mini-loop).
     /// Cleared by any real playback start (`play`).
@@ -249,6 +250,7 @@ actor PlayerService: PlayerServiceProtocol {
         guard tracks.indices.contains(startIndex) else { return }
 
         isHandlingPlaybackError = false
+        playbackErrorRecovery.playbackStarted()
 
         // Resolve the target server BEFORE mutating any queue/shuffle state, so an early failure
         // leaves the current session fully intact (no half-applied shuffle/smart-shuffle flags).
@@ -477,6 +479,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func playRadio(_ station: InternetRadioStation) async throws {
         isHandlingPlaybackError = false
+        playbackErrorRecovery.playbackStarted()
         cancelPendingScrobble()
         cancelPendingCacheDownload()
         cancelFadeTasks()
@@ -1051,6 +1054,16 @@ actor PlayerService: PlayerServiceProtocol {
     func resume() async {
         logPlaybackCommand("resume")
         isHandlingPlaybackError = false
+        playbackErrorRecovery.playbackStarted()
+        // After a terminal playback error the engine has been stopped but the queue and
+        // selection remain. Play is the user's retry.
+        let currentPlaybackState = await MainActor.run { state.playbackState }
+        if case .error = currentPlaybackState {
+            let (queue, index) = await MainActor.run { (state.queue, state.currentIndex) }
+            guard queue.indices.contains(index) else { return }
+            try? await play(tracks: queue, startIndex: index)
+            return
+        }
         let restoredPosition = pendingRestoreInfo?.seekTime
         // User explicitly pressed play — cancel any pending restore auto-pause and lift eof guard.
         restorePauseTask?.cancel()
@@ -1182,6 +1195,7 @@ actor PlayerService: PlayerServiceProtocol {
         pendingRestoreInfo = nil
         isRestoringSession = false
         isHandlingPlaybackError = false
+        playbackErrorRecovery.playbackStarted()
         await MainActor.run {
             state.playbackState = .idle
             state.currentTrack = nil
@@ -1582,6 +1596,7 @@ actor PlayerService: PlayerServiceProtocol {
     func restoreSession() async {
         guard let data = await sessionService.loadRestoredSession() else { return }
         isHandlingPlaybackError = false
+        playbackErrorRecovery.playbackStarted()
 
         let track = data.queue[data.currentIndex]
         await MainActor.run {
@@ -2218,6 +2233,14 @@ actor PlayerService: PlayerServiceProtocol {
     func handleAudioStateChanged(_ newState: AudioPlayerState) async {
         switch newState {
         case .playing:
+            let recovered = isHandlingPlaybackError
+            isHandlingPlaybackError = false
+            playbackErrorRecovery.playbackStarted()
+            if recovered {
+                await MainActor.run { state.playbackState = .playing }
+                startProgressTimer()
+                startPositionSaveTimer()
+            }
             guard let info = pendingRestoreInfo else { break }
             pendingRestoreInfo = nil
             // Seek while engine is running — processSource() is a no-op when paused.
@@ -2251,7 +2274,7 @@ actor PlayerService: PlayerServiceProtocol {
                 let name = await MainActor.run { state.currentRadio?.name ?? "" }
                 await handleLiveStreamFailure(stationName: name, error: nil)
             } else {
-                await surfacePlaybackError()
+                await handleNonLivePlaybackFailure()
             }
         default:
             break
@@ -2260,20 +2283,85 @@ actor PlayerService: PlayerServiceProtocol {
 
     /// Called by AudioStreamingDelegate on unexpected errors.
     func handleAudioError(_ error: AudioPlayerError) async {
+        // A replaced stream can still deliver callbacks from the failed one. Only the engine
+        // actually being in `.error` is a new failure worth acting on.
+        guard audioPlayer.state == .error else { return }
         Logger.player.error("[PLAYER] AudioStreaming unexpected error: \(error.localizedDescription, privacy: .public)")
         let isLive = await MainActor.run { state.isLiveStream }
         if isLive {
             let name = await MainActor.run { state.currentRadio?.name ?? "" }
             await handleLiveStreamFailure(stationName: name, error: nil)
         } else {
+            await handleNonLivePlaybackFailure()
+        }
+    }
+
+    /// Recover from a transient AudioStreaming error once by reopening the current track at
+    /// the position the user was at. Repeated callbacks from the failed stream are ignored
+    /// while the replacement source starts.
+    private func handleNonLivePlaybackFailure() async {
+        guard audioPlayer.state == .error else { return }
+        if isHandlingPlaybackError {
+            // The error came from the replacement source, so recovery did not work.
+            await surfacePlaybackError(force: true)
+            return
+        }
+        switch playbackErrorRecovery.playbackError() {
+        case .retry:
+            isHandlingPlaybackError = true
+            let retried = await retryPlaybackAfterError()
+            if !retried {
+                await surfacePlaybackError(force: true)
+            }
+        case .fail:
             await surfacePlaybackError()
         }
     }
 
+    /// Re-resolve the current track and restart AudioStreaming at the last known position.
+    /// Returns false when the source cannot be re-resolved, which makes the error terminal.
+    private func retryPlaybackAfterError() async -> Bool {
+        // Leave `.error` synchronously so queued callbacks from the failed stream fall into
+        // the stale-callback guard while the new source is being resolved.
+        cancelFadeTasks()
+        cancelPendingCacheDownload()
+        cancelPendingPrefetch()
+        stopProgressTimer()
+        stopPositionSaveTimer()
+        audioPlayer.stop()
+
+        let (track, position) = await MainActor.run { (state.currentTrack, state.position) }
+        guard let track else { return false }
+        let freshSource: MediaSource
+        do {
+            if let serverId = await MainActor.run(body: { serverService.state.activeServer?.id }) {
+                freshSource = try await mediaResolver.resolve(songId: track.id, serverId: serverId)
+            } else if let currentSource {
+                freshSource = currentSource
+            } else {
+                throw CassetteError.serverNotConfigured
+            }
+        } catch {
+            Logger.player.error("[RECOVER] retry resolve failed for '\(track.title, privacy: .public)': \(error, privacy: .public)")
+            return false
+        }
+
+        currentSource = freshSource
+        pendingRestoreInfo = position > 1 ? (seekTime: position, pause: false) : nil
+        restorePauseTask?.cancel()
+        restorePauseTask = nil
+        isRestoringSession = false
+        Logger.player.warning("[RECOVER] restarting '\(track.title, privacy: .public)' at \(position, format: .fixed(precision: 1))s after playback error")
+        audioPlayer.play(url: freshSource.url, headers: freshSource.customHeaders)
+        return true
+    }
+
     /// Terminal failure for queue playback: stop the engine so audio can never keep playing
     /// while the transport shows the error/play state, and publish rate 0 to Now Playing.
-    private func surfacePlaybackError() async {
-        guard !isHandlingPlaybackError else { return }
+    private func surfacePlaybackError(force: Bool = false) async {
+        if !force {
+            guard !isHandlingPlaybackError else { return }
+        }
         isHandlingPlaybackError = true
         cancelFadeTasks()
         cancelPendingCacheDownload()
