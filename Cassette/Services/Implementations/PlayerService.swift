@@ -74,6 +74,8 @@ actor PlayerService: PlayerServiceProtocol {
     #endif
 
     private var isHandlingEndOfTrack = false
+    /// Guards the terminal error transition against AudioStreaming's repeated error callbacks.
+    private var isHandlingPlaybackError = false
     /// True when playback stopped cleanly at the END of the queue (repeat off). `resume()` reads this to restart
     /// from track 0 instead of replaying the last track (which would hit EOF and re-stop — the mini-loop).
     /// Cleared by any real playback start (`play`).
@@ -245,6 +247,8 @@ actor PlayerService: PlayerServiceProtocol {
 
     private func play(tracks: [DisplayableSong], startIndex: Int, markShuffled: Bool) async throws {
         guard tracks.indices.contains(startIndex) else { return }
+
+        isHandlingPlaybackError = false
 
         // Resolve the target server BEFORE mutating any queue/shuffle state, so an early failure
         // leaves the current session fully intact (no half-applied shuffle/smart-shuffle flags).
@@ -472,6 +476,7 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Live Stream
 
     func playRadio(_ station: InternetRadioStation) async throws {
+        isHandlingPlaybackError = false
         cancelPendingScrobble()
         cancelPendingCacheDownload()
         cancelFadeTasks()
@@ -1045,6 +1050,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func resume() async {
         logPlaybackCommand("resume")
+        isHandlingPlaybackError = false
         let restoredPosition = pendingRestoreInfo?.seekTime
         // User explicitly pressed play — cancel any pending restore auto-pause and lift eof guard.
         restorePauseTask?.cancel()
@@ -1175,6 +1181,7 @@ actor PlayerService: PlayerServiceProtocol {
         currentSource = nil
         pendingRestoreInfo = nil
         isRestoringSession = false
+        isHandlingPlaybackError = false
         await MainActor.run {
             state.playbackState = .idle
             state.currentTrack = nil
@@ -1574,6 +1581,7 @@ actor PlayerService: PlayerServiceProtocol {
 
     func restoreSession() async {
         guard let data = await sessionService.loadRestoredSession() else { return }
+        isHandlingPlaybackError = false
 
         let track = data.queue[data.currentIndex]
         await MainActor.run {
@@ -2243,7 +2251,7 @@ actor PlayerService: PlayerServiceProtocol {
                 let name = await MainActor.run { state.currentRadio?.name ?? "" }
                 await handleLiveStreamFailure(stationName: name, error: nil)
             } else {
-                await MainActor.run { state.playbackState = .error(.timeout) }
+                await surfacePlaybackError()
             }
         default:
             break
@@ -2258,8 +2266,24 @@ actor PlayerService: PlayerServiceProtocol {
             let name = await MainActor.run { state.currentRadio?.name ?? "" }
             await handleLiveStreamFailure(stationName: name, error: nil)
         } else {
-            await MainActor.run { state.playbackState = .error(.timeout) }
+            await surfacePlaybackError()
         }
+    }
+
+    /// Terminal failure for queue playback: stop the engine so audio can never keep playing
+    /// while the transport shows the error/play state, and publish rate 0 to Now Playing.
+    private func surfacePlaybackError() async {
+        guard !isHandlingPlaybackError else { return }
+        isHandlingPlaybackError = true
+        cancelFadeTasks()
+        cancelPendingCacheDownload()
+        cancelPendingPrefetch()
+        stopProgressTimer()
+        stopPositionSaveTimer()
+        audioPlayer.stop()
+        pendingRestoreInfo = nil
+        await MainActor.run { state.playbackState = .error(.timeout) }
+        await pushPositionSnapshot(rate: 0)
     }
 
     // MARK: - Next track artwork pre-load
