@@ -144,7 +144,15 @@ actor LibraryService: LibraryServiceProtocol {
         Logger.library.info("allAlbums() called")
         do {
             let scope = await musicFolderScope()
-            let result = try await client().getAlbumList2(type: .alphabeticalByName, size: 500, musicFolderId: scope)
+            let c = try await client()
+            let result = try await Self.collectAllPages { offset in
+                try await c.getAlbumList2(
+                    type: .newest,
+                    size: 500,
+                    offset: offset,
+                    musicFolderId: scope
+                )
+            }
             Logger.library.info("allAlbums() done — \(result.count, privacy: .public) items")
             return result
         } catch {
@@ -152,6 +160,28 @@ actor LibraryService: LibraryServiceProtocol {
             Logger.library.error("allAlbums() error type: \(type(of: error), privacy: .public)")
             throw error
         }
+    }
+
+    /// Walks `getAlbumList2` in 500-item pages, preserving server order and skipping duplicates.
+    ///
+    /// Paging stops on an empty page or when a page adds no unseen album, which also guards against
+    /// servers that ignore `offset`. Offset advances by the page's actual count because some
+    /// servers cap `size` below the requested 500.
+    nonisolated static func collectAllPages(
+        _ fetch: (_ offset: Int) async throws -> [AlbumID3]
+    ) async throws -> [AlbumID3] {
+        var albums: [AlbumID3] = []
+        var seen = Set<String>()
+        var offset = 0
+        while true {
+            let page = try await fetch(offset)
+            guard !page.isEmpty else { break }
+            let unseen = page.filter { seen.insert($0.id).inserted }
+            guard !unseen.isEmpty else { break }
+            albums.append(contentsOf: unseen)
+            offset += page.count
+        }
+        return albums
     }
 
     func allSongs(offset: Int, count: Int) async throws -> [Song] {

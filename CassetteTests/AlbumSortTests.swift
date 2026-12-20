@@ -13,11 +13,12 @@ struct AlbumSortTests {
 
     private func album(
         _ id: String, artist: String? = nil, year: Int? = nil, genre: String? = nil,
-        playCount: Int? = nil, played: Date? = nil, starred: Date? = nil, rating: Int? = nil
+        playCount: Int? = nil, created: Date? = nil, played: Date? = nil,
+        starred: Date? = nil, rating: Int? = nil
     ) -> AlbumID3 {
         AlbumID3(
             id: id, name: id, songCount: 10, duration: 2400, artist: artist,
-            playCount: playCount, starred: starred, year: year, genre: genre,
+            playCount: playCount, created: created, starred: starred, year: year, genre: genre,
             played: played, userRating: rating
         )
     }
@@ -95,6 +96,29 @@ struct AlbumSortTests {
     func artistJumpBarKey() {
         let albums = [album("a", artist: "Marrow"), album("b", artist: "3 Doors Down")]
         #expect(albums.availableAlphabetLetters(keyPath: \.artistOrEmpty) == ["M", "#"])
+    }
+
+    @Test("recently added can keep the server's newest order")
+    func recentlyAddedTrustsServerOrder() {
+        let albums = [
+            album("server-first", created: Date(timeIntervalSince1970: 1_000)),
+            album("server-second", created: Date(timeIntervalSince1970: 2_000)),
+            album("no-date"),
+        ]
+        // The fetched list is already in the server's newest order; the Home row shows it as-is.
+        #expect(
+            AlbumSort.recentlyAdded
+                .sorted(albums, preservingServerOrderForRecentlyAdded: true)
+                .map(\.id) == ["server-first", "server-second", "no-date"]
+        )
+        // Without the server-order guarantee, Recently Added orderings still sort by created.
+        #expect(ids(.recentlyAdded, albums) == ["server-second", "server-first", "no-date"])
+        // Server-order preservation only applies to Recently Added.
+        #expect(
+            AlbumSort.name
+                .sorted(albums, preservingServerOrderForRecentlyAdded: true)
+                .map(\.id) == ["no-date", "server-first", "server-second"]
+        )
     }
 }
 

@@ -53,6 +53,17 @@ nonisolated enum AlbumSort: String, CaseIterable, Sendable {
     /// Orders an already-fetched album array. Missing fields (no `created`, no `year`, no `artist`, ...) sort
     /// last. The orderings added after the first three break ties by album name so the result is stable.
     func sorted(_ albums: [AlbumID3]) -> [AlbumID3] {
+        sorted(albums, preservingServerOrderForRecentlyAdded: false)
+    }
+
+    /// Orders an already-fetched album array, optionally trusting the server's newest order for
+    /// `.recentlyAdded`. The Home "Recently Added" row shows the server's newest albums as returned;
+    /// re-sorting the same list by `created` can disagree when dates are missing or tied, so the
+    /// global album list preserves that order to keep "See All" starting with the same albums.
+    func sorted(_ albums: [AlbumID3], preservingServerOrderForRecentlyAdded: Bool) -> [AlbumID3] {
+        if preservingServerOrderForRecentlyAdded, self == .recentlyAdded {
+            return albums
+        }
         switch self {
         case .recentlyAdded:
             return albums.sorted { ($0.created ?? .distantPast) > ($1.created ?? .distantPast) }

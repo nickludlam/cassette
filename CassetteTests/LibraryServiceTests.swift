@@ -42,6 +42,58 @@ struct LibraryServiceNormalizationTests {
     }
 }
 
+@Suite("LibraryService — album paging")
+struct LibraryServiceAlbumPagingTests {
+
+    private func album(_ id: String) -> AlbumID3 {
+        AlbumID3(id: id, name: id, songCount: 10, duration: 2400)
+    }
+
+    @Test("collects every page in server order and advances by actual page size")
+    func collectsAllPages() async throws {
+        let first = [album("a"), album("b")]
+        let second = [album("c")]
+        var offsets: [Int] = []
+        let albums = try await LibraryService.collectAllPages { offset in
+            offsets.append(offset)
+            // Emulate a server that caps pages at two albums despite the requested size.
+            switch offset {
+            case 0: return first
+            case 2: return second
+            default: return []
+            }
+        }
+        #expect(albums.map(\.id) == ["a", "b", "c"])
+        #expect(offsets == [0, 2, 3])
+    }
+
+    @Test("stops when a server ignores offset and repeats a page")
+    func stopsOnRepeatedPage() async throws {
+        let repeated = [album("a")]
+        var calls = 0
+        let albums = try await LibraryService.collectAllPages { _ in
+            calls += 1
+            return repeated
+        }
+        #expect(albums.map(\.id) == ["a"])
+        #expect(calls == 2)
+    }
+
+    @Test("skips albums repeated across page boundaries")
+    func deduplicatesAcrossPages() async throws {
+        let first = [album("a"), album("b")]
+        let second = [album("b"), album("c")]
+        let albums = try await LibraryService.collectAllPages { offset in
+            switch offset {
+            case 0: return first
+            case 2: return second
+            default: return []
+            }
+        }
+        #expect(albums.map(\.id) == ["a", "b", "c"])
+    }
+}
+
 @Suite("Playback report")
 struct PlaybackReportTests {
 

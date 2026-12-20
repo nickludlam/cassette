@@ -35,6 +35,7 @@ struct HomeView: View {
     @State private var showCreatePlaylist = false
     @State private var navigateToSettings = false
     @State private var navigateToAllAlbums = false
+    @AppStorage("cassette.albumSort") private var albumSort: AlbumSort = .recentlyAdded
     // Local mutable copy for smooth drag-to-reorder; synced from @Query on count changes.
     @State private var localPinnedItems: [PinnedItem] = []
     @State private var dropTargetId: String?
@@ -208,6 +209,7 @@ struct HomeView: View {
                         if !vm.recentAlbums.isEmpty {
                             CarouselSection(title: "Recently Added", onSeeAll: {
                                 #if os(macOS)
+                                albumSort = .recentlyAdded
                                 NotificationCenter.default.post(name: .cassetteSelectAlbums, object: nil)
                                 #else
                                 navigateToAllAlbums = true

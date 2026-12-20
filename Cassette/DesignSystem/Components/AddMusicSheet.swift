@@ -332,7 +332,7 @@ private struct AddMusicAlbumList: View {
         phase = .loading
         do {
             switch mode {
-            case .all:            albums = try await svc.allAlbums()
+            case .all:            albums = AlbumSort.name.sorted(try await svc.allAlbums())
             case .recentlyAdded:  albums = try await svc.recentlyAddedAlbums(size: 100)
             case .recentlyPlayed: albums = try await svc.recentlyPlayedAlbums(size: 100)
             }

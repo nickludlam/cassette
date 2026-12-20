@@ -52,6 +52,7 @@ protocol LibraryServiceProtocol: AnyObject, Sendable {
     func unstar(songIds: [String], albumIds: [String], artistIds: [String]) async throws
     func getStarred2() async throws -> Starred2
     func recentlyAddedAlbums(size: Int) async throws -> [AlbumID3]
+    /// The complete album library in the server's newest-first order (paged, never truncated).
     func allAlbums() async throws -> [AlbumID3]
 
     /// One page of the library's songs via search3's empty-query wildcard — Navidrome's only whole-library

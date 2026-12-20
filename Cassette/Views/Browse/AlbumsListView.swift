@@ -27,7 +27,10 @@ struct AlbumsListView: View {
     #endif
 
     /// Albums in the user's chosen order (client-side, so switching sort never re-fetches).
-    private func sortedAlbums(_ vm: AlbumListViewModel) -> [AlbumID3] { albumSort.sorted(vm.albums) }
+    private func sortedAlbums(_ vm: AlbumListViewModel) -> [AlbumID3] {
+        // The list is fetched from the server in newest order, the same order the Home row uses.
+        albumSort.sorted(vm.albums, preservingServerOrderForRecentlyAdded: true)
+    }
 
     var body: some View {
         Group {
