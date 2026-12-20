@@ -47,9 +47,14 @@ final class AlbumListViewModel {
         isLoading = true
         isLoadingMore = false
         error = nil
+        defer {
+            if currentGeneration == generation {
+                isLoading = false
+            }
+        }
         do {
             if let page = try await libraryService.albumPage(sort: sort, offset: 0, size: Self.pageSize) {
-                guard currentGeneration == generation, !Task.isCancelled else { return }
+                guard currentGeneration == generation else { return }
                 Logger.boot.notice("🟣 albumPage(\(sort.rawValue, privacy: .public)) returned \(page.count, privacy: .public) items")
                 albums = page
                 hasMore = page.count == Self.pageSize
@@ -57,7 +62,7 @@ final class AlbumListViewModel {
                 nextOffset = page.count
             } else {
                 let result = try await libraryService.allAlbums()
-                guard currentGeneration == generation, !Task.isCancelled else { return }
+                guard currentGeneration == generation else { return }
                 Logger.boot.notice("🟣 allAlbums() returned \(result.count, privacy: .public) items")
                 albums = result
                 hasMore = false
@@ -65,14 +70,12 @@ final class AlbumListViewModel {
                 nextOffset = result.count
             }
         } catch {
-            guard currentGeneration == generation, !Task.isCancelled else { return }
+            guard currentGeneration == generation else { return }
+            if error is CancellationError || Task.isCancelled { return }
             Logger.boot.error("🔴 AlbumListViewModel load failed: \(error, privacy: .public)")
             self.error = UserFacingError.from(error)
             albums = []
             hasMore = false
-        }
-        if currentGeneration == generation {
-            isLoading = false
         }
     }
 
@@ -92,18 +95,19 @@ final class AlbumListViewModel {
                 offset: nextOffset,
                 size: Self.pageSize
             ) else {
-                guard currentGeneration == generation, !Task.isCancelled else { return }
+                guard currentGeneration == generation else { return }
                 hasMore = false
                 return
             }
-            guard currentGeneration == generation, !Task.isCancelled else { return }
+            guard currentGeneration == generation else { return }
             let existing = Set(albums.map(\.id))
             let newAlbums = page.filter { !existing.contains($0.id) }
             albums.append(contentsOf: newAlbums)
             nextOffset += page.count
             hasMore = page.count == Self.pageSize && !newAlbums.isEmpty
         } catch {
-            guard currentGeneration == generation, !Task.isCancelled else { return }
+            guard currentGeneration == generation else { return }
+            if error is CancellationError || Task.isCancelled { return }
             Logger.boot.error("🔴 AlbumListViewModel load-next-page failed: \(error, privacy: .public)")
             loadMoreError = UserFacingError.from(error)
         }

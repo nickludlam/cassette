@@ -144,4 +144,16 @@ struct AlbumListViewModelPagingTests {
         #expect(vm.loadMoreError == nil)
         #expect(!vm.hasMore)
     }
+
+    @Test("a cancelled load clears loading instead of leaving the spinner up")
+    func cancelledLoadClearsLoading() async throws {
+        let service = PagedAlbumTestLibraryService()
+        service.pageError = CancellationError()
+        let vm = AlbumListViewModel(libraryService: service)
+
+        await vm.load(sort: .recentlyAdded)
+        #expect(!vm.isLoading)
+        #expect(vm.error == nil)
+        #expect(vm.albums.isEmpty)
+    }
 }
