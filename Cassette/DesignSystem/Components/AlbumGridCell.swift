@@ -7,7 +7,8 @@ import SwiftUI
 import SwiftSonic
 
 /// Adaptive grid cell for album browse surfaces.
-/// Displays a square cover art, album name, and artist name.
+/// Displays a square cover art, album name, and artist name, with the same hover play control
+/// as the Home carousel on macOS.
 struct AlbumGridCell: View {
     let album: AlbumID3
     var zoomSourceId: String? = nil
@@ -19,9 +20,21 @@ struct AlbumGridCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: CassetteSpacing.s) {
             GeometryReader { geo in
-                CoverArtView(id: album.coverArt ?? album.id, size: Int(geo.size.width * 2))
-                    .frame(width: geo.size.width, height: geo.size.width)
-                    .cassetteCoverStyle(cornerRadius: CassetteCornerRadius.standard)
+                ZStack {
+                    NavigationLink(value: HomeDestination.album(album)) {
+                        CoverArtView(id: album.coverArt ?? album.id, size: Int(geo.size.width * 2))
+                            .frame(width: geo.size.width, height: geo.size.width)
+                            .cassetteCoverStyle(cornerRadius: CassetteCornerRadius.standard)
+                    }
+                    .buttonStyle(.plain)
+
+                    #if os(macOS)
+                    if isHovered {
+                        AlbumPlayButton(album: album)
+                            .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    }
+                    #endif
+                }
             }
             .aspectRatio(1, contentMode: .fit)
             .cassetteMatchedTransitionSource(id: zoomSourceId, in: zoomNamespace)
@@ -31,17 +44,24 @@ struct AlbumGridCell: View {
             .onHover { isHovered = $0 }
             #endif
 
-            Text(album.name)
-                .font(.cassetteCellTitle)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            NavigationLink(value: HomeDestination.album(album)) {
+                VStack(alignment: .leading, spacing: CassetteSpacing.xs) {
+                    Text(album.name)
+                        .font(.cassetteCellTitle)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let artist = album.artist {
-                Text(artist)
-                    .font(.cassetteCaption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    if let artist = album.artist {
+                        Text(artist)
+                            .font(.cassetteCaption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .lazyCollectionContextMenu(

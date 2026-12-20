@@ -34,28 +34,10 @@ struct CarouselAlbumCard: View {
             .buttonStyle(.plain)
 
             if isHovered {
-                Button {
-                    Task {
-                        guard let c = container else { return }
-                        if let loaded = try? await c.libraryService.album(id: album.id),
-                           let songs = loaded.song, !songs.isEmpty {
-                            let tracks = songs.map { DisplayableSong(from: $0, isDownloaded: false) }
-                            try? await c.playerService.play(tracks: tracks, startIndex: 0)
-                        }
-                    }
-                } label: {
-                    Circle()
-                        .fill(.ultraThinMaterial)
-                        .frame(width: 44, height: 44)
-                        .overlay {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(Color.cassetteAccent)
-                        }
-                }
-                .buttonStyle(.plain)
-                .frame(width: 180, height: 180)
-                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                AlbumPlayButton(album: album)
+                    .buttonStyle(.plain)
+                    .frame(width: 180, height: 180)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
         }
         .frame(width: 180)

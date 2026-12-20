@@ -156,10 +156,7 @@ struct AlbumsListView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 24) {
                     ForEach(sortedAlbums(vm)) { album in
-                        NavigationLink(value: HomeDestination.album(album)) {
-                            AlbumGridCell(album: album)
-                        }
-                        .buttonStyle(.plain)
+                        AlbumGridCell(album: album)
                     }
                 }
                 .padding(24)
@@ -170,10 +167,7 @@ struct AlbumsListView: View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110, maximum: 180), spacing: CassetteSpacing.l)], spacing: CassetteSpacing.l) {
                 ForEach(sortedAlbums(vm)) { album in
-                    NavigationLink(value: HomeDestination.album(album)) {
-                        AlbumGridCell(album: album)
-                    }
-                    .buttonStyle(.plain)
+                    AlbumGridCell(album: album)
                 }
             }
             .padding(CassetteSpacing.l)

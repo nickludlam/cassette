@@ -135,10 +135,7 @@ struct ArtistDetailMacOS: View {
             if artistAlbumsGrid {
                 LazyVGrid(columns: albumGridColumns, spacing: 24) {
                     ForEach(albumSort.sorted(albums)) { album in
-                        NavigationLink(value: HomeDestination.album(album)) {
-                            AlbumGridCell(album: album)
-                        }
-                        .buttonStyle(.plain)
+                        AlbumGridCell(album: album)
                     }
                 }
                 .padding(.horizontal, 32)
@@ -146,11 +143,8 @@ struct ArtistDetailMacOS: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHGrid(rows: albumGridRows, alignment: .top, spacing: 24) {
                         ForEach(albumSort.sorted(albums)) { album in
-                            NavigationLink(value: HomeDestination.album(album)) {
-                                AlbumGridCell(album: album)
-                                    .frame(width: 180)
-                            }
-                            .buttonStyle(.plain)
+                            AlbumGridCell(album: album)
+                                .frame(width: 180)
                         }
                     }
                     .padding(.horizontal, 32)
