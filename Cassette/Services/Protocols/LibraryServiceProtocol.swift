@@ -54,6 +54,11 @@ protocol LibraryServiceProtocol: AnyObject, Sendable {
     func recentlyAddedAlbums(size: Int) async throws -> [AlbumID3]
     /// The complete album library in the server's newest-first order (paged, never truncated).
     func allAlbums() async throws -> [AlbumID3]
+    /// One page of albums in the server's ordering for `sort`.
+    ///
+    /// Returns `nil` when the server cannot page that ordering as a complete, ordered collection;
+    /// callers then load the full library and sort it client-side.
+    func albumPage(sort: AlbumSort, offset: Int, size: Int) async throws -> [AlbumID3]?
 
     /// One page of the library's songs via search3's empty-query wildcard — Navidrome's only whole-library
     /// song enumeration (there is no dedicated endpoint). Returned in server order; callers page with
@@ -148,6 +153,9 @@ protocol LibraryServiceProtocol: AnyObject, Sendable {
 }
 
 extension LibraryServiceProtocol {
+    /// Default: no server-paged ordering. Lightweight conformers keep their existing behaviour.
+    func albumPage(sort: AlbumSort, offset: Int, size: Int) async throws -> [AlbumID3]? { nil }
+
     /// Default: no libraries to choose between, which is what an offline or stub conformer should
     /// report. Keeps the existing lightweight conformers source-compatible.
     func musicFolders() async throws -> [MusicFolder] { [] }

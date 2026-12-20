@@ -162,6 +162,32 @@ actor LibraryService: LibraryServiceProtocol {
         }
     }
 
+    /// The Subsonic album-list ordering that can page the whole library for `sort`, if any.
+    ///
+    /// Only complete orderings qualify: the ranked list types (`frequent`, `recent`, `highest`,
+    /// `starred`) may omit albums, and `byYear`/`byGenre` need parameters or drop untagged albums,
+    /// so those keep the full-library client-side path.
+    nonisolated static func serverListType(for sort: AlbumSort) -> AlbumListType? {
+        switch sort {
+        case .recentlyAdded: return .newest
+        case .name:          return .alphabeticalByName
+        case .artist:        return .alphabeticalByArtist
+        case .releaseYear, .mostPlayed, .recentlyPlayed, .genre, .starred, .rating:
+            return nil
+        }
+    }
+
+    func albumPage(sort: AlbumSort, offset: Int, size: Int) async throws -> [AlbumID3]? {
+        guard let type = Self.serverListType(for: sort) else { return nil }
+        let scope = await musicFolderScope()
+        return try await client().getAlbumList2(
+            type: type,
+            size: min(max(size, 1), 500),
+            offset: max(offset, 0),
+            musicFolderId: scope
+        )
+    }
+
     /// Walks `getAlbumList2` in 500-item pages, preserving server order and skipping duplicates.
     ///
     /// Paging stops on an empty page or when a page adds no unseen album, which also guards against

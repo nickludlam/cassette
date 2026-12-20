@@ -8,6 +8,11 @@ import SwiftData
 import SwiftSonic
 import OSLog
 
+private struct AlbumsLoadKey: Hashable {
+    let library: LibraryLoadKey?
+    let sort: AlbumSort
+}
+
 struct AlbumsListView: View {
     @Environment(\.appContainer) private var container
     @State private var viewModel: AlbumListViewModel?
@@ -26,10 +31,11 @@ struct AlbumsListView: View {
     }
     #endif
 
-    /// Albums in the user's chosen order (client-side, so switching sort never re-fetches).
+    /// Albums in the user's chosen order. Server-paged orderings arrive already sorted; sorts
+    /// without a complete server ordering still sort the full library client-side.
     private func sortedAlbums(_ vm: AlbumListViewModel) -> [AlbumID3] {
-        // The list is fetched from the server in newest order, the same order the Home row uses.
-        albumSort.sorted(vm.albums, preservingServerOrderForRecentlyAdded: true)
+        guard vm.requiresClientSorting else { return vm.albums }
+        return albumSort.sorted(vm.albums)
     }
 
     var body: some View {
@@ -57,7 +63,7 @@ struct AlbumsListView: View {
                 }
             }
         }
-        .task(id: container?.serverState.libraryLoadKey) {
+        .task(id: AlbumsLoadKey(library: container?.serverState.libraryLoadKey, sort: albumSort)) {
             Logger.boot.notice("🟢 AlbumsListView task fired — activeServer=\(String(describing: container?.serverState.activeServer?.baseURL), privacy: .public) isOnline=\(String(describing: container?.serverState.isOnline), privacy: .public)")
             guard let svc = container?.libraryService else {
                 Logger.boot.error("🔴 AlbumsListView: container?.libraryService is nil — skipping")
@@ -68,7 +74,7 @@ struct AlbumsListView: View {
                 Logger.boot.notice("🟡 AlbumsListView: isOnline=false — skipping load")
                 return
             }
-            await viewModel?.load()
+            await viewModel?.load(sort: albumSort)
         }
     }
 
@@ -91,7 +97,7 @@ struct AlbumsListView: View {
                 systemImage: "exclamationmark.triangle",
                 title: "Unable to Load Albums",
                 subtitle: LocalizedStringKey(error.displayMessage),
-                action: error.retryAction { Task { await vm.load() } }
+                action: error.retryAction { Task { await vm.load(sort: albumSort) } }
             )
         } else if vm.albums.isEmpty {
             EmptyStateView(
@@ -111,21 +117,26 @@ struct AlbumsListView: View {
     private func albumsList(_ vm: AlbumListViewModel) -> some View {
         let albums = sortedAlbums(vm)
         ScrollViewReader { proxy in
-            List(albums) { album in
-                NavigationLink(value: HomeDestination.album(album)) {
-                    AlbumRow(
-                        albumId: album.id,
-                        name: album.name,
-                        artist: album.artist,
-                        year: album.year,
-                        coverArtId: album.coverArt
-                    )
+            List {
+                ForEach(albums) { album in
+                    NavigationLink(value: HomeDestination.album(album)) {
+                        AlbumRow(
+                            albumId: album.id,
+                            name: album.name,
+                            artist: album.artist,
+                            year: album.year,
+                            coverArtId: album.coverArt
+                        )
+                    }
+                    .id(album.id)
                 }
-                .id(album.id)
+                if vm.hasMore || vm.loadMoreError != nil {
+                    loadMoreFooter(vm)
+                }
             }
             .listStyle(.plain)
             .miniPlayerBottomMargin()
-            .refreshable { await vm.load() }
+            .refreshable { await vm.load(sort: albumSort) }
             #if os(iOS)
             .safeAreaInset(edge: .trailing, spacing: 0) {
                 // The A–Z jump bar only makes sense when sorted alphabetically, keyed by what is
@@ -157,7 +168,27 @@ struct AlbumsListView: View {
             let count = Self.gridColumnCount(for: geo.size.width)
             let columns = Array(repeating: GridItem(.flexible(), spacing: 16), count: count)
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 24) {
+                LazyVStack(spacing: 24) {
+                    LazyVGrid(columns: columns, spacing: 24) {
+                        ForEach(sortedAlbums(vm)) { album in
+                            NavigationLink(value: HomeDestination.album(album)) {
+                                AlbumGridCell(album: album)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if vm.hasMore || vm.loadMoreError != nil {
+                        loadMoreFooter(vm)
+                    }
+                }
+                .padding(24)
+            }
+            .refreshable { await vm.load(sort: albumSort) }
+        }
+        #else
+        ScrollView {
+            LazyVStack(spacing: CassetteSpacing.l) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110, maximum: 180), spacing: CassetteSpacing.l)], spacing: CassetteSpacing.l) {
                     ForEach(sortedAlbums(vm)) { album in
                         NavigationLink(value: HomeDestination.album(album)) {
                             AlbumGridCell(album: album)
@@ -165,25 +196,42 @@ struct AlbumsListView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(24)
-            }
-            .refreshable { await vm.load() }
-        }
-        #else
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110, maximum: 180), spacing: CassetteSpacing.l)], spacing: CassetteSpacing.l) {
-                ForEach(sortedAlbums(vm)) { album in
-                    NavigationLink(value: HomeDestination.album(album)) {
-                        AlbumGridCell(album: album)
-                    }
-                    .buttonStyle(.plain)
+                if vm.hasMore || vm.loadMoreError != nil {
+                    loadMoreFooter(vm)
                 }
             }
             .padding(CassetteSpacing.l)
         }
-        .refreshable { await vm.load() }
+        .refreshable { await vm.load(sort: albumSort) }
         .miniPlayerBottomMargin()
         #endif
+    }
+
+    @ViewBuilder
+    private func loadMoreFooter(_ vm: AlbumListViewModel) -> some View {
+        if let error = vm.loadMoreError {
+            VStack(spacing: CassetteSpacing.xs) {
+                Text(LocalizedStringKey(error.displayMessage))
+                    .font(.cassetteCaption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Retry") {
+                    Task { await vm.loadNextPage(sort: albumSort) }
+                }
+                .font(.cassetteCaption)
+                .foregroundStyle(Color.cassetteAccent)
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, CassetteSpacing.m)
+        } else if vm.hasMore {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, CassetteSpacing.m)
+                .task(id: vm.albums.count) {
+                    await vm.loadNextPage(sort: albumSort)
+                }
+        }
     }
 
     #if os(macOS)

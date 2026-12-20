@@ -49,6 +49,16 @@ struct LibraryServiceAlbumPagingTests {
         AlbumID3(id: id, name: id, songCount: 10, duration: 2400)
     }
 
+    @Test("only complete orderings page server-side")
+    func serverListTypeMapping() {
+        #expect(LibraryService.serverListType(for: .recentlyAdded)?.rawValue == "newest")
+        #expect(LibraryService.serverListType(for: .name)?.rawValue == "alphabeticalByName")
+        #expect(LibraryService.serverListType(for: .artist)?.rawValue == "alphabeticalByArtist")
+        for sort in [AlbumSort.releaseYear, .mostPlayed, .recentlyPlayed, .genre, .starred, .rating] {
+            #expect(LibraryService.serverListType(for: sort) == nil, "\(sort) should use the full-library path")
+        }
+    }
+
     @Test("collects every page in server order and advances by actual page size")
     func collectsAllPages() async throws {
         let first = [album("a"), album("b")]
