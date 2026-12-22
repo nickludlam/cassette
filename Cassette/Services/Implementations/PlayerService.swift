@@ -17,6 +17,14 @@ nonisolated enum CrossfadePhase: Sendable {
     case fadeIn
 }
 
+nonisolated struct StreamBufferingThresholds: Equatable, Sendable {
+    let flushQueueOnSeek: Bool
+    let bufferSizeInSeconds: Double
+    let secondsRequiredToStartPlaying: Double
+    let gracePeriodAfterSeekInSeconds: Double
+    let secondsRequiredToStartPlayingAfterBufferUnderrun: Int
+}
+
 actor PlayerService: PlayerServiceProtocol {
     nonisolated let state: PlayerState
 
@@ -104,6 +112,10 @@ actor PlayerService: PlayerServiceProtocol {
     /// Task scheduled to download and cache the current track at +30s of playback.
     /// Cancelled when track changes via cancelPendingCacheDownload().
     private var cacheDownloadTask: Task<Void, Never>?
+    /// Token identifying an actively transferring cache task, so a buffering-state cancellation only
+    /// kills a live download and never the still-sleeping +30s timer.
+    private var activeCacheTransferToken: Int?
+    private var cacheTransferGeneration = 0
     private let cacheSession: URLSession
     /// Task that prefetches the next queued track into cache ahead of the crossfade window.
     /// Cancelled on every track transition via cancelPendingPrefetch().
@@ -168,8 +180,9 @@ actor PlayerService: PlayerServiceProtocol {
         self.statsService = statsService
         self.listenBrainzService = listenBrainzService
         let cacheConfig = URLSessionConfiguration.default
+        // Idle-between-bytes timeout only. timeoutIntervalForResource stays at the system default
+        // so a large lossless file on a slow link is not failed by a whole-file deadline.
         cacheConfig.timeoutIntervalForRequest = 30
-        cacheConfig.timeoutIntervalForResource = 30
         self.cacheSession = URLSession(configuration: cacheConfig)
 
         let prefetchConfig = URLSessionConfiguration.default
@@ -191,12 +204,13 @@ actor PlayerService: PlayerServiceProtocol {
         audioSessionConfigured = false
         #endif
 
+        let thresholds = Self.streamBufferingThresholds
         let playerConfig = AudioPlayerConfiguration(
-            flushQueueOnSeek: true,
-            bufferSizeInSeconds: 20,
-            secondsRequiredToStartPlaying: 1,
-            gracePeriodAfterSeekInSeconds: 2.5,
-            secondsRequiredToStartPlayingAfterBufferUnderrun: 6,
+            flushQueueOnSeek: thresholds.flushQueueOnSeek,
+            bufferSizeInSeconds: thresholds.bufferSizeInSeconds,
+            secondsRequiredToStartPlaying: thresholds.secondsRequiredToStartPlaying,
+            gracePeriodAfterSeekInSeconds: thresholds.gracePeriodAfterSeekInSeconds,
+            secondsRequiredToStartPlayingAfterBufferUnderrun: thresholds.secondsRequiredToStartPlayingAfterBufferUnderrun,
             enableLogs: false
         )
         let player = AudioPlayer(configuration: playerConfig)
@@ -350,7 +364,7 @@ actor PlayerService: PlayerServiceProtocol {
             if let cacheStreamURL {
                 cacheDownloadTask = Task { [audioStreamCache, downloadService, serverService, cacheSession, weak self] in
                     try? await Task.sleep(for: .seconds(30))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, let self, await self.shouldRunBackgroundDownloadNow() else { return }
                     if await audioStreamCache.cachedURL(forSongId: songId, serverId: serverId) != nil { return }
                     if await downloadService.isDownloaded(songId: songId, serverId: serverId) { return }
                     let isExpensive = await MainActor.run { serverService.state.isExpensive }
@@ -358,9 +372,10 @@ actor PlayerService: PlayerServiceProtocol {
                         Logger.player.debug("Cache skipped — cellular for '\(songId, privacy: .public)'")
                         return
                     }
+                    guard !Task.isCancelled, await self.shouldRunBackgroundDownloadNow() else { return }
+                    let token = await self.beginCacheTransfer()
                     do {
-                        // TODO(crossfade-followup): cacheSession 30s resource timeout caps large-file caching on slow links
-                        try await self?.downloadAndCache(
+                        try await self.downloadAndCache(
                             songId: songId,
                             serverId: serverId,
                             streamURL: cacheStreamURL,
@@ -370,6 +385,7 @@ actor PlayerService: PlayerServiceProtocol {
                     } catch {
                         Logger.player.debug("Cache download failed for '\(songId, privacy: .public)': \(error, privacy: .public)")
                     }
+                    await self.endCacheTransfer(token: token)
                 }
             } else {
                 Logger.player.debug("Cache: no URL for '\(songId, privacy: .public)' in \(cacheFormat.rawValue) — skipping")
@@ -1789,6 +1805,56 @@ actor PlayerService: PlayerServiceProtocol {
     private func cancelPendingCacheDownload() {
         cacheDownloadTask?.cancel()
         cacheDownloadTask = nil
+        activeCacheTransferToken = nil
+    }
+
+    /// Cancels only an actively downloading cache task. A timer still inside its +30s sleep is left
+    /// alone: AudioStreaming reports `bufferring` on every initial `play()` too, and killing that timer
+    /// there would disable caching for every streamed track. The timer re-checks engine state on wake.
+    private func cancelActiveCacheTransfer() {
+        guard activeCacheTransferToken != nil else { return }
+        cancelPendingCacheDownload()
+    }
+
+    private func beginCacheTransfer() -> Int {
+        cacheTransferGeneration &+= 1
+        activeCacheTransferToken = cacheTransferGeneration
+        return cacheTransferGeneration
+    }
+
+    private func endCacheTransfer(token: Int) {
+        if activeCacheTransferToken == token {
+            activeCacheTransferToken = nil
+        }
+    }
+
+    private func shouldRunBackgroundDownloadNow() async -> Bool {
+        let playbackState = await MainActor.run { state.playbackState }
+        return Self.shouldRunBackgroundDownload(
+            isEnginePlaying: audioPlayer.state == .playing,
+            playbackState: playbackState
+        )
+    }
+
+    /// Full-file cache and prefetch downloads must never compete with a stream that is refilling its
+    /// ring buffer. Both the engine and the transport have to be actively playing.
+    nonisolated static func shouldRunBackgroundDownload(isEnginePlaying: Bool, playbackState: PlaybackState) -> Bool {
+        isEnginePlaying && playbackState == .playing
+    }
+
+    /// AudioStreaming's seek state only waits for 1024 PCM frames (~23 ms at 44.1 kHz) before resuming;
+    /// `gracePeriodAfterSeekInSeconds` is the silent-render budget before it forces `.playing` anyway,
+    /// not a pre-roll buffer target. `secondsRequiredToStartPlayingAfterBufferUnderrun` is different:
+    /// `.rebuffering` outputs silence until that many seconds of PCM are buffered. A 6s post-underrun
+    /// floor turned brief hiccups into multi-second dead air, so keep a moderate refill target.
+    nonisolated static var streamBufferingThresholds: StreamBufferingThresholds {
+        StreamBufferingThresholds(
+            flushQueueOnSeek: true,
+            bufferSizeInSeconds: 20,
+            secondsRequiredToStartPlaying: 1,
+            gracePeriodAfterSeekInSeconds: 0.5,
+            secondsRequiredToStartPlayingAfterBufferUnderrun: 3
+        )
     }
 
     // MARK: - Crossfade prefetch
@@ -1814,9 +1880,10 @@ actor PlayerService: PlayerServiceProtocol {
         // Snapshot only the scalars each tick — never copy the whole `state.queue` array (it can be large
         // and this runs every 500ms). The next-song element is read on MainActor only when we actually
         // proceed, in a single hop alongside the server id (also trimming one MainActor round-trip).
-        let (currentIndex, duration, position) = await MainActor.run {
-            (state.currentIndex, state.duration, state.position)
+        let (playbackState, currentIndex, duration, position) = await MainActor.run {
+            (state.playbackState, state.currentIndex, state.duration, state.position)
         }
+        guard Self.shouldRunBackgroundDownload(isEnginePlaying: audioPlayer.state == .playing, playbackState: playbackState) else { return }
         guard duration > 0 else { return }
         let remaining = duration - position
         guard PlayerService.shouldSchedulePrefetch(crossfadeDuration: crossfadeConfig.duration, remaining: remaining) else { return }
@@ -1828,6 +1895,7 @@ actor PlayerService: PlayerServiceProtocol {
             return (state.queue[nextIndex], serverId)
         }
         guard let resolved else { return }
+        guard Self.shouldRunBackgroundDownload(isEnginePlaying: audioPlayer.state == .playing, playbackState: playbackState) else { return }
 
         prefetchScheduled = true
         Logger.player.debug("[PREFETCH] scheduling prefetch for '\(resolved.nextSong.title, privacy: .public)' (remaining=\(String(format: "%.1f", remaining))s)")
@@ -1871,10 +1939,14 @@ actor PlayerService: PlayerServiceProtocol {
             return
         }
 
+        // Cancellation (seek, track change, buffering) can run while the awaits above are in flight.
+        // Do not spawn a transfer for a prefetch that was already cancelled.
+        guard prefetchScheduled, !Task.isCancelled else { return }
+
         prefetchTask = Task { [prefetchSession, weak self] in
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self, await self.shouldRunBackgroundDownloadNow() else { return }
             do {
-                try await self?.downloadAndCache(
+                try await self.downloadAndCache(
                     songId: songId,
                     serverId: serverId,
                     streamURL: streamURL,
@@ -2242,6 +2314,9 @@ actor PlayerService: PlayerServiceProtocol {
                 self.isRestoringSession = false
                 Logger.player.info("[RESTORE] seek landed — paused at \(self.audioPlayer.progress, format: .fixed(precision: 1))s")
             }
+        case .bufferring:
+            cancelActiveCacheTransfer()
+            cancelPendingPrefetch()
         case .error:
             Logger.player.error("[PLAYER] AudioStreaming entered error state")
             let isLive = await MainActor.run { state.isLiveStream }
