@@ -295,22 +295,6 @@ actor NowPlayingService: NowPlayingServiceProtocol {
         }
     }
 
-    // MARK: - Periodic position push
-
-    func pushPosition(elapsed: TimeInterval, rate: Float, duration: TimeInterval) async {
-        guard elapsed >= 0, duration > 0, elapsed <= duration else { return }
-        await MainActor.run {
-            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-            info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-            info[MPMediaItemPropertyPlaybackDuration] = duration
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            #if os(macOS)
-            MPNowPlayingInfoCenter.default().playbackState = .playing
-            #endif
-        }
-    }
-
     func pushPlaybackRate(_ rate: Float) async {
         await MainActor.run {
             // Nothing on screen yet means nothing to pause: a rate alone would publish an empty entry.

@@ -16,6 +16,10 @@ protocol AudioStreamCacheProtocol: AnyObject, Sendable {
 
     func store(data: Data, forSongId songId: String, serverId: UUID, mimeType: String) async throws -> URL
 
+    /// Stores a downloaded temp file into the cache. AudioStreamCache moves the file directly
+    /// instead of loading the whole track into memory and writing a second copy.
+    func store(fileAt tempURL: URL, forSongId songId: String, serverId: UUID, mimeType: String) async throws -> URL
+
     /// Updates the maximum number of cached tracks. Triggers FIFO eviction if current count exceeds the new limit.
     func setMaxTracks(_ value: Int) async
 
@@ -27,4 +31,12 @@ protocol AudioStreamCacheProtocol: AnyObject, Sendable {
 
     /// Deletes all cached tracks for a specific server — called at server switch (phase 6).
     func clearAllForServer(_ serverId: UUID) async
+}
+
+extension AudioStreamCacheProtocol {
+    /// Default fallback so lightweight test doubles only need to implement store(data:).
+    func store(fileAt tempURL: URL, forSongId songId: String, serverId: UUID, mimeType: String) async throws -> URL {
+        let data = try Data(contentsOf: tempURL)
+        return try await store(data: data, forSongId: songId, serverId: serverId, mimeType: mimeType)
+    }
 }

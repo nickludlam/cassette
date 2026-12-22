@@ -29,15 +29,19 @@ actor AudioStreamCache: AudioStreamCacheProtocol {
     nonisolated static let minMaxTracks: Int = 1
     nonisolated static let maxMaxTracks: Int = 10
 
-    init(modelContainer: ModelContainer, maxTracks: Int = AudioStreamCache.defaultMaxTracks) {
+    init(
+        modelContainer: ModelContainer,
+        maxTracks: Int = AudioStreamCache.defaultMaxTracks,
+        cacheDirectory: URL? = nil
+    ) {
         self.modelContainer = modelContainer
         self.maxTracks = max(Self.minMaxTracks, min(Self.maxMaxTracks, maxTracks))
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        self.cacheDirectory = caches.appendingPathComponent("app.cassette/audio", isDirectory: true)
+        self.cacheDirectory = cacheDirectory ?? caches.appendingPathComponent("app.cassette/audio", isDirectory: true)
 
         do {
-            try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
         } catch {
             Logger.cache.debug("AudioStreamCache: failed to create cache directory — \(error)")
         }
@@ -81,6 +85,10 @@ actor AudioStreamCache: AudioStreamCacheProtocol {
 
     // MARK: - Storage
 
+    private enum CacheStoreError: Error {
+        case emptyFile
+    }
+
     /// Stores audio data in the cache. Upserts the SwiftData record, then runs FIFO eviction.
     func store(data: Data, forSongId songId: String, serverId: UUID, mimeType: String) async throws -> URL {
         let ext = audioExtension(mimeType: mimeType)
@@ -90,6 +98,45 @@ actor AudioStreamCache: AudioStreamCacheProtocol {
         try data.write(to: fileURL, options: .atomic)
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? Int64(data.count)
 
+        await upsertRecord(songId: songId, serverId: serverId, relativePath: relativePath, fileSize: fileSize, mimeType: mimeType)
+        await evictToFitLimit()
+        Logger.cache.info("Cached '\(songId, privacy: .public)' (\(fileSize) bytes, \(mimeType, privacy: .public))")
+        return fileURL
+    }
+
+    /// Moves a downloaded temp file into the cache on the same volume (rename, no byte copy and
+    /// no whole-file Data buffer), falling back to copy+delete only across volumes. File I/O stays
+    /// on this actor; only the small SwiftData record upsert hops to MainActor.
+    func store(fileAt tempURL: URL, forSongId songId: String, serverId: UUID, mimeType: String) async throws -> URL {
+        let ext = audioExtension(mimeType: mimeType)
+        let relativePath = "\(serverId.uuidString)-\(songId).\(ext)"
+        let fileURL = cacheDirectory.appendingPathComponent(relativePath)
+        let fm = FileManager.default
+
+        try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: fileURL.path) {
+            try fm.removeItem(at: fileURL)
+        }
+        do {
+            try fm.moveItem(at: tempURL, to: fileURL)
+        } catch {
+            try fm.copyItem(at: tempURL, to: fileURL)
+            try? fm.removeItem(at: tempURL)
+        }
+
+        let fileSize = (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int64) ?? 0
+        guard fileSize > 0 else {
+            try? fm.removeItem(at: fileURL)
+            throw CacheStoreError.emptyFile
+        }
+
+        await upsertRecord(songId: songId, serverId: serverId, relativePath: relativePath, fileSize: fileSize, mimeType: mimeType)
+        await evictToFitLimit()
+        Logger.cache.info("Cached '\(songId, privacy: .public)' from file (\(fileSize) bytes, \(mimeType, privacy: .public))")
+        return fileURL
+    }
+
+    private func upsertRecord(songId: String, serverId: UUID, relativePath: String, fileSize: Int64, mimeType: String) async {
         await MainActor.run {
             let context = ModelContext(modelContainer)
             let existing = (try? context.fetch(FetchDescriptor<CachedTrack>(predicate: #Predicate { $0.songId == songId })))?
@@ -114,10 +161,6 @@ actor AudioStreamCache: AudioStreamCacheProtocol {
                 Logger.cache.debug("AudioStreamCache: store save failed — \(error)")
             }
         }
-
-        await evictToFitLimit()
-        Logger.cache.info("Cached '\(songId, privacy: .public)' (\(fileSize) bytes, \(mimeType, privacy: .public))")
-        return fileURL
     }
 
     private func audioExtension(mimeType: String) -> String {

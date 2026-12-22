@@ -139,6 +139,7 @@ struct CassetteApp: App {
                 c.playerService.stopAudioEngineSync()
                 let sema = DispatchSemaphore(value: 0)
                 Task {
+                    await c.playerService.saveCurrentPosition()
                     await c.playerService.stop()
                     await c.nowPlayingService.stop()
                     sema.signal()

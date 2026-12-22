@@ -447,7 +447,7 @@ actor PlayerService: PlayerServiceProtocol {
             artist: song.artist,
             album: song.albumName,
             duration: duration,
-            position: 0,
+            position: startingPosition,
             playbackRate: 1.0,
             artworkURL: artworkURL,
             artworkHeaders: artworkHeaders,
@@ -1492,8 +1492,11 @@ actor PlayerService: PlayerServiceProtocol {
     /// Lightweight position-only flush — called from scenePhase .inactive on iOS
     /// to protect the current position against a fast process kill.
     func saveCurrentPosition() async {
-        let pos = audioPlayer.progress
-        guard pos > 0 else { return }
+        // Use the published state position (updated every 0.5s) rather than audioPlayer.progress:
+        // on macOS termination the engine is already stopped before this flush runs, so its
+        // audioPlayingEntry may already be cleared.
+        let pos = await MainActor.run { state.position }
+        guard pos.isFinite, pos > 0 else { return }
         await sessionService.savePosition(pos)
         Task { [weak self] in await self?.saveServerPlayQueueIfNeeded(force: true) }
     }
@@ -1691,11 +1694,13 @@ actor PlayerService: PlayerServiceProtocol {
 
     // MARK: - Position save timer
 
+    nonisolated static let positionSaveIntervalSeconds: TimeInterval = 5
+
     private func startPositionSaveTimer() {
         stopPositionSaveTimer()
         positionSaveTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(Self.positionSaveIntervalSeconds))
                 guard !Task.isCancelled else { break }
                 guard !isRestoringSession else { continue }
                 // Position-only update — queue/track/mode already saved at each state change. Check the
@@ -1736,7 +1741,6 @@ actor PlayerService: PlayerServiceProtocol {
                         self.state.duration = audioDuration
                     }
                 }
-                await self.periodicNowPlayingPush(elapsed: progress)
                 await self.checkScrobbleThreshold()
                 await self.checkPrefetchThreshold()
                 await self.checkFadeOutThreshold()
@@ -2311,18 +2315,18 @@ actor PlayerService: PlayerServiceProtocol {
         // truncated body) — a broken cache file plays as silence through FileAudioSource.
         try AudioResponseValidator.validate(fileAt: tempURL, response: response, songId: songId, logger: Logger.cache)
 
-        let data = try Data(contentsOf: tempURL)
         let ext = streamURL.pathExtension
         let mimeType = response.mimeType ?? (ext.isEmpty ? "audio/mpeg" : "audio/\(ext)")
 
-        _ = try await audioStreamCache.store(
-            data: data,
+        let cachedURL = try await audioStreamCache.store(
+            fileAt: tempURL,
             forSongId: songId,
             serverId: serverId,
             mimeType: mimeType
         )
+        let cachedSize = (try? FileManager.default.attributesOfItem(atPath: cachedURL.path)[.size] as? Int64) ?? 0
 
-        Logger.player.info("Cached '\(songId, privacy: .public)' from stream (\(data.count) bytes, \(mimeType, privacy: .public))")
+        Logger.player.info("Cached '\(songId, privacy: .public)' from stream (\(cachedSize) bytes, \(mimeType, privacy: .public))")
     }
 
     // MARK: - NowPlaying position push
@@ -2388,18 +2392,6 @@ actor PlayerService: PlayerServiceProtocol {
             songId: track.id
         )
         await nowPlayingService?.update(with: snapshot)
-    }
-
-    /// Called from the progress timer to keep MPNowPlayingInfoCenter in sync.
-    /// Guards ensure we only push during live playback — not during transitions, live streams,
-    /// or when elapsed is out of range — so we never send a stale or impossible position.
-    private func periodicNowPlayingPush(elapsed: TimeInterval) async {
-        let (playbackState, duration, isLiveStream, hasTrack) = await MainActor.run {
-            (state.playbackState, state.duration, state.isLiveStream, state.currentTrack != nil)
-        }
-        guard case .playing = playbackState, !isLiveStream, hasTrack else { return }
-        guard elapsed >= 0, duration > 0, elapsed <= duration else { return }
-        await nowPlayingService?.pushPosition(elapsed: elapsed, rate: 1.0, duration: duration)
     }
 
     // nonisolated: safe — only called during app termination

@@ -19,13 +19,10 @@ protocol NowPlayingServiceProtocol: AnyObject, Sendable {
     /// service in AppContainer.
     func setFavoritesService(_ service: any FavoritesServiceProtocol) async
 
-    /// Pushes a full metadata + artwork update (called from PlayerService on track change or seek).
+    /// Pushes a full metadata + artwork update, or merges position/rate when artworkURL is nil
+    /// (called from PlayerService on track change, play/pause/resume and seek — not on a timer,
+    /// so MPNowPlayingInfoCenter extrapolates position between user events).
     func update(with snapshot: NowPlayingSnapshot) async
-
-    /// Merges elapsed time, rate, and duration into the existing nowPlayingInfo dict without
-    /// touching title, artist, or artwork. Called on every periodic tick to prevent iOS
-    /// extrapolation drift on the lock screen.
-    func pushPosition(elapsed: TimeInterval, rate: Float, duration: TimeInterval) async
 
     /// Merges only the playback rate into the existing nowPlayingInfo dict. For a live stream,
     /// which has no position or duration, this is what tells the lock screen (and CarPlay) that
